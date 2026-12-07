@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arabic ITSM Classifier — route Arabic IT tickets</title>
+  <meta name="description" content="Paste an Arabic IT support ticket and see which category, sub-category and issue type it belongs to. Free public demo and API.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");</script>
+  <script defer src="https://analytics.trugraph.io/script.js" data-website-id="0f2a4400-e08e-4658-9599-a77fe43e9e1f"></script>
+</head>
+<body>
+  <main class="wrap">
+    <section class="hero">
+      <h1 data-i18n="hero_title"></h1>
+      <p data-i18n="hero_sub"></p>
+    </section>
+    <div id="playground"></div>
+    <section class="page" style="padding-block-end:2rem">
+      <div class="panel-flat row">
+        <span data-i18n="api_pitch"></span>
+        <span class="spacer"></span>
+        <a class="btn btn-sm" href="/docs" data-i18n="read_docs"></a>
+      </div>
+    </section>
+  </main>
+  <script type="module">
+    import { initShell, addStrings, mountPlayground, $ } from "/static/js/app.js";
+    addStrings({
+      en: {
+        hero_title: "Send an Arabic IT ticket to the right desk",
+        hero_sub: "Write a support ticket in Arabic, in any dialect. The model picks its category, sub-category and issue type from 48 ITSM classes.",
+        api_pitch: "Want this inside your helpdesk? The same models are available over a simple JSON API.",
+        read_docs: "Read the API docs",
+      },
+      ar: {
+        hero_title: "وجّه تذكرة الدعم العربية إلى القسم الصحيح",
+        hero_sub: "اكتب تذكرة دعم فني بالعربية، بأي لهجة. يحدد النموذج فئتها وفئتها الفرعية ونوع المشكلة من بين 48 فئة.",
+        api_pitch: "تريد هذا داخل نظام الدعم لديك؟ نفس النماذج متاحة عبر API بسيطة بصيغة JSON.",
+        read_docs: "اقرأ توثيق الـ API",
+      },
+    });
+    await initShell("try");
+    mountPlayground($("#playground"));
+  </script>
+</body>
+</html>

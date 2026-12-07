@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Your account — Arabic ITSM Classifier</title>
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");</script>
+  <script defer src="https://analytics.trugraph.io/script.js" data-website-id="0f2a4400-e08e-4658-9599-a77fe43e9e1f"></script>
+</head>
+<body>
+  <main class="narrow page stack">
+    <div class="row">
+      <div>
+        <h1 data-i18n="acc_h" style="margin:0"></h1>
+        <p class="muted" id="who" style="margin:0"></p>
+      </div>
+      <span class="spacer"></span>
+      <button class="btn btn-sm" id="logout" type="button" data-i18n="sign_out"></button>
+    </div>
+
+    <section class="panel stack">
+      <h2 data-i18n="tok_h"></h2>
+      <p class="muted" data-i18n="tok_sub"></p>
+      <pre style="margin:0"><code>Authorization: Bearer itsm_…</code></pre>
+      <div id="newTok"></div>
+      <form class="row" id="tokForm">
+        <label for="tokName" class="sr-only" data-i18n="tok_name"></label>
+        <input type="text" id="tokName" maxlength="60" data-i18n-ph="tok_name" style="flex:1;min-width:180px">
+        <button class="btn btn-primary" type="submit" data-i18n="tok_create"></button>
+      </form>
+      <table class="table" id="tokTable">
+        <thead><tr><th data-i18n="tok_label"></th><th data-i18n="tok_prefix"></th><th data-i18n="tok_expires"></th><th data-i18n="tok_used"></th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="small muted" id="tokEmpty" data-i18n="tok_empty" hidden></p>
+    </section>
+
+    <section class="panel stack">
+      <h2 data-i18n="pw_h"></h2>
+      <form id="pwForm" class="stack">
+        <input type="text" autocomplete="username" id="pwUser" hidden>
+        <div class="field"><label for="cur" data-i18n="pw_cur"></label><input type="password" id="cur" autocomplete="current-password" required></div>
+        <div class="field"><label for="nw"><span data-i18n="pw_new"></span> <span class="hint" data-i18n="pw_hint"></span></label><input type="password" id="nw" autocomplete="new-password" minlength="8" required></div>
+        <div><button class="btn" type="submit" data-i18n="pw_save"></button></div>
+      </form>
+    </section>
+  </main>
+  <script type="module">
+    import { initShell, addStrings, api, t, esc, fmtDate, toast, $ } from "/static/js/app.js";
+    addStrings({
+      en: {
+        acc_h: "Your account", tok_label: "Name", tok_h: "API tokens",
+        tok_sub: "Send a token in the Authorization header to get 20 requests a minute and 1,000 a day. Tokens expire 7 days after you create them; you can have 3 at a time.",
+        tok_name: "Token name, e.g. helpdesk-staging", tok_create: "Create token", tok_prefix: "Starts with", tok_expires: "Expires", tok_used: "Last used",
+        tok_revoke: "Revoke", tok_empty: "No active tokens. Create one to call the API with higher limits.", tok_never: "Never",
+        tok_once: "Copy this token now. It won't be shown again.", tok_copy: "Copy", tok_copied: "Token copied.", tok_revoked: "Token revoked.",
+        pw_h: "Change password", pw_cur: "Current password", pw_new: "New password", pw_hint: "At least 8 characters", pw_save: "Change password", pw_done: "Password changed. Other devices were signed out.",
+        signed_in_as: "Signed in as {e}",
+      },
+      ar: {
+        acc_h: "حسابك", tok_label: "الاسم", tok_h: "مفاتيح الـ API",
+        tok_sub: "أرسل المفتاح في ترويسة Authorization لتحصل على 20 طلبًا في الدقيقة و1000 يوميًا. تنتهي صلاحية المفتاح بعد 7 أيام من إنشائه، ويمكنك امتلاك 3 مفاتيح في الوقت نفسه.",
+        tok_name: "اسم المفتاح، مثل helpdesk-staging", tok_create: "أنشئ مفتاحًا", tok_prefix: "يبدأ بـ", tok_expires: "ينتهي", tok_used: "آخر استخدام",
+        tok_revoke: "إلغاء", tok_empty: "لا توجد مفاتيح نشطة. أنشئ مفتاحًا لاستخدام الـ API بحد أعلى.", tok_never: "لم يُستخدم",
+        tok_once: "انسخ هذا المفتاح الآن، لن يظهر مرة أخرى.", tok_copy: "نسخ", tok_copied: "تم نسخ المفتاح.", tok_revoked: "تم إلغاء المفتاح.",
+        pw_h: "تغيير كلمة المرور", pw_cur: "كلمة المرور الحالية", pw_new: "كلمة المرور الجديدة", pw_hint: "8 أحرف على الأقل", pw_save: "غيّر كلمة المرور", pw_done: "تم تغيير كلمة المرور وتسجيل الخروج من الأجهزة الأخرى.",
+        signed_in_as: "مسجّل الدخول باسم {e}",
+      },
+    });
+    const cfg = await initShell("");
+    if (!cfg?.user) location.replace("/login?next=/account");
+    const renderWho = () => { $("#who").textContent = t("signed_in_as", { e: cfg.user.email }); };
+    renderWho();
+    $("#pwUser").value = cfg.user.email;
+
+    let tokens = [];
+    const renderTokens = () => {
+      $("#tokEmpty").hidden = tokens.length > 0;
+      $("#tokTable").hidden = tokens.length === 0;
+      $("#tokTable tbody").innerHTML = tokens.map((k) => `<tr>
+        <td data-th="${esc(t("tok_label"))}">${esc(k.name)}</td>
+        <td data-th="${esc(t("tok_prefix"))}"><code>${esc(k.prefix)}…</code></td>
+        <td data-th="${esc(t("tok_expires"))}">${esc(fmtDate(k.expires_at))}</td>
+        <td data-th="${esc(t("tok_used"))}">${k.last_used_at ? esc(fmtDate(k.last_used_at)) : esc(t("tok_never"))}</td>
+        <td><button class="btn btn-sm btn-danger" data-id="${k.id}" type="button">${esc(t("tok_revoke"))}</button></td></tr>`).join("");
+    };
+    const load = async () => { tokens = (await api("/api/tokens")).tokens; renderTokens(); };
+    await load();
+    document.addEventListener("langchange", () => { renderWho(); renderTokens(); });
+
+    $("#tokForm").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api("/api/tokens", { method: "POST", body: { name: $("#tokName").value || "token" } });
+        $("#tokName").value = "";
+        $("#newTok").innerHTML = `<div class="notice notice-ok stack"><span>${esc(t("tok_once"))}</span>
+          <pre style="margin:0;white-space:pre-wrap;word-break:break-all">${esc(r.token)}</pre>
+          <div><button class="btn btn-sm" id="copy" type="button">${esc(t("tok_copy"))}</button></div></div>`;
+        $("#copy").onclick = async () => { await navigator.clipboard.writeText(r.token); toast(t("tok_copied")); };
+        await load();
+      } catch (err) { toast(err.message); }
+    };
+    $("#tokTable").onclick = async (e) => {
+      const b = e.target.closest("button[data-id]"); if (!b) return;
+      await api(`/api/tokens/${b.dataset.id}`, { method: "DELETE" });
+      toast(t("tok_revoked")); await load();
+    };
+    $("#pwForm").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/auth/password", { method: "POST", body: { current_password: $("#cur").value, new_password: $("#nw").value } });
+        $("#pwForm").reset(); toast(t("pw_done"));
+      } catch (err) { toast(err.message); }
+    };
+    $("#logout").onclick = async () => { await api("/api/auth/logout", { method: "POST" }); location.href = "/"; };
+  </script>
+</body>
+</html>

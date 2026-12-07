@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Account — Arabic ITSM Classifier</title>
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");</script>
+  <script defer src="https://analytics.trugraph.io/script.js" data-website-id="0f2a4400-e08e-4658-9599-a77fe43e9e1f"></script>
+</head>
+<body>
+  <main class="auth">
+    <h1 id="h"></h1>
+    <p class="muted" id="sub"></p>
+    <form class="panel" id="f" novalidate>
+      <div class="field" id="emailField">
+        <label for="email" data-i18n="a_email"></label>
+        <input type="email" id="email" autocomplete="email" dir="ltr" required>
+      </div>
+      <div class="field" id="pwField">
+        <label for="password"><span id="pwLabel"></span> <span class="hint" data-i18n="a_pw_hint" id="pwHint"></span></label>
+        <input type="password" id="password" minlength="8" maxlength="128" required>
+      </div>
+      <div class="hp" aria-hidden="true"><label>Website<input type="text" id="website" tabindex="-1" autocomplete="off"></label></div>
+      <div id="ts" style="margin-block-start:1rem"></div>
+      <div id="msg" style="margin-block-start:1rem" aria-live="polite"></div>
+      <button class="btn btn-primary" id="go" type="submit"></button>
+    </form>
+    <p class="small" id="links"></p>
+  </main>
+  <script type="module">
+    import { initShell, addStrings, api, t, esc, mountTurnstile, $ } from "/static/js/app.js";
+    addStrings({
+      en: {
+        a_email: "Email", a_pw: "Password", a_newpw: "New password", a_pw_hint: "At least 8 characters",
+        login_h: "Sign in", login_sub: "Sign in to manage API tokens and get higher limits.", login_go: "Sign in",
+        register_h: "Create an account", register_sub: "Free. It raises your limit to 1,000 requests a day and lets you create API tokens.", register_go: "Create account",
+        forgot_h: "Reset your password", forgot_sub: "Enter your email and we'll send you a link to set a new password.", forgot_go: "Send reset link",
+        reset_h: "Choose a new password", reset_sub: "This signs you out everywhere else.", reset_go: "Save new password",
+        to_register: "No account yet? Create one", to_login: "Already have an account? Sign in", to_forgot: "Forgot your password?",
+        reset_done: "Password saved. You can sign in now.", forgot_done: "If that email has an account, a reset link is on its way. Check your inbox and spam folder.",
+        mail_off: "Email isn't configured on this server yet, so reset links can't be sent.",
+        no_token: "This reset link is missing its token. Request a new one.",
+      },
+      ar: {
+        a_email: "البريد الإلكتروني", a_pw: "كلمة المرور", a_newpw: "كلمة المرور الجديدة", a_pw_hint: "8 أحرف على الأقل",
+        login_h: "تسجيل الدخول", login_sub: "سجّل الدخول لإدارة مفاتيح الـ API والحصول على حد أعلى.", login_go: "تسجيل الدخول",
+        register_h: "إنشاء حساب", register_sub: "مجاني. يرفع حدك إلى 1000 طلب يوميًا ويتيح لك إنشاء مفاتيح API.", register_go: "إنشاء الحساب",
+        forgot_h: "إعادة تعيين كلمة المرور", forgot_sub: "أدخل بريدك وسنرسل لك رابطًا لتعيين كلمة مرور جديدة.", forgot_go: "أرسل رابط الاستعادة",
+        reset_h: "اختر كلمة مرور جديدة", reset_sub: "سيؤدي هذا إلى تسجيل خروجك من كل الأجهزة الأخرى.", reset_go: "احفظ كلمة المرور",
+        to_register: "ليس لديك حساب؟ أنشئ حسابًا", to_login: "لديك حساب؟ سجّل الدخول", to_forgot: "نسيت كلمة المرور؟",
+        reset_done: "تم حفظ كلمة المرور. يمكنك تسجيل الدخول الآن.", forgot_done: "إذا كان لهذا البريد حساب، فرابط الاستعادة في الطريق. راجع البريد الوارد ومجلد الرسائل غير المرغوبة.",
+        mail_off: "البريد الإلكتروني غير مُعدّ على هذا الخادم بعد، لذا لا يمكن إرسال روابط الاستعادة.",
+        no_token: "رابط الاستعادة ينقصه الرمز. اطلب رابطًا جديدًا.",
+      },
+    });
+    const cfg = await initShell("");
+    const mode = location.pathname.slice(1); // login | register | forgot | reset
+    const params = new URLSearchParams(location.search);
+    const next = (params.get("next") || "/account").startsWith("/") ? (params.get("next") || "/account") : "/account";
+    let getTs = () => null;
+    if (mode === "register" || mode === "forgot") getTs = await mountTurnstile($("#ts"));
+
+    const notice = (cls, text) => { $("#msg").innerHTML = `<div class="notice notice-${cls}">${esc(text)}</div>`; };
+    const render = () => {
+      $("#h").textContent = t(`${mode}_h`);
+      $("#sub").textContent = t(`${mode}_sub`);
+      $("#go").textContent = t(`${mode}_go`);
+      $("#pwLabel").textContent = t(mode === "reset" ? "a_newpw" : "a_pw");
+      $("#emailField").hidden = mode === "reset";
+      $("#pwField").hidden = mode === "forgot";
+      $("#pwHint").hidden = mode === "login";
+      $("#password").autocomplete = mode === "login" ? "current-password" : "new-password";
+      const links = {
+        login: [["/register", "to_register"], ["/forgot", "to_forgot"]],
+        register: [["/login", "to_login"]],
+        forgot: [["/login", "to_login"]],
+        reset: [["/login", "to_login"]],
+      }[mode];
+      $("#links").innerHTML = links.map(([h, k]) => `<a href="${h}">${esc(t(k))}</a>`).join("<br>");
+      if (mode === "forgot" && cfg && !cfg.email_enabled) notice("warn", t("mail_off"));
+      if (mode === "reset" && !params.get("token")) notice("error", t("no_token"));
+    };
+    render();
+    document.addEventListener("langchange", render);
+    if (cfg?.user && (mode === "login" || mode === "register")) location.replace(next);
+
+    $("#f").onsubmit = async (e) => {
+      e.preventDefault();
+      const email = $("#email").value.trim(), password = $("#password").value, website = $("#website").value || null;
+      $("#go").disabled = true;
+      try {
+        if (mode === "login") {
+          await api("/api/auth/login", { method: "POST", body: { email, password, website } });
+          location.href = next;
+        } else if (mode === "register") {
+          await api("/api/auth/register", { method: "POST", body: { email, password, website, turnstile_token: getTs() } });
+          location.href = "/account";
+        } else if (mode === "forgot") {
+          await api("/api/auth/forgot", { method: "POST", body: { email, website, turnstile_token: getTs() } });
+          notice("ok", t("forgot_done"));
+        } else {
+          await api("/api/auth/reset", { method: "POST", body: { token: params.get("token") || "", password } });
+          notice("ok", t("reset_done"));
+          setTimeout(() => (location.href = "/login"), 1500);
+        }
+      } catch (err) {
+        notice(err.status === 429 ? "warn" : "error", err.message);
+      } finally {
+        $("#go").disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>

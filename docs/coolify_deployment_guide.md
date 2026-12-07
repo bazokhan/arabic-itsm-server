@@ -1,217 +1,77 @@
-# Coolify VPS Deployment Guide (Dockerfile)
+# Coolify VPS Deployment Guide (Docker Compose)
 
-This guide deploys this project on Coolify using the repository Dockerfile so deployment succeeds with one push.
+Deploys this project on Coolify with `docker-compose.yaml`, which carries:
 
-It includes:
-- FastAPI startup command (so the app does not restart-loop)
-- automatic Hugging Face model sync on container start
-- persistent model/cache storage (models + SQLite database)
-- default model set to L3
-- SQLite database for classification history, feedback, monitoring, and visitor logs
+- a named volume `itsm_data` mounted at `/data` (models, HF cache, SQLite DB) so nothing is re-downloaded on redeploy
+- container limits sized for a 2 vCPU / 4 GB VPS: `mem_limit: 2560m`, `cpus: 1.5`
+- a healthcheck on `/api/health`
 
-## 1) What This Docker Deployment Does
+## 1) Why the old Dockerfile deploy hung
 
-On every container start:
-1. creates model/cache directories under `/data` AND the DB directory `/data/db/`
-2. downloads (or reuses) model snapshots from Hugging Face:
-   - `albaz2000/marbert-arabic-itsm-l3-categories`
-   - `albaz2000/arabert-arabic-itsm-l3-categories`
-3. starts the API with:
+- The old entrypoint downloaded every model (~3 GB) **before** starting uvicorn, so the port stayed closed for minutes and Coolify kept the deployment "in progress".
+- Dockerfile mode had no volume unless one was added by hand, so `/data` was thrown away on each deploy and the models downloaded again.
 
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port $PORT
-```
+Now the server starts in seconds and each model downloads into `/data/models` on its **first request**, once.
 
-Model discovery uses:
-- `MODEL_DIRS=/data/models`
-- default model id: `marbert-arabic-itsm-l3-categories`
+## 2) Switch the Coolify resource to Docker Compose
 
-## 2) Prerequisites
+1. If a deployment is stuck: open the resource → **Deployments** → cancel the running one. If it won't cancel, restart the Coolify proxy/queue from **Servers → your server**, or run `docker ps` on the VPS and stop the stuck `coolify-helper` container.
+2. Resource → **Configuration → General → Build Pack**: choose **Docker Compose**, compose file `docker-compose.yaml` (repo root).
+   If Coolify doesn't let you change the build pack, create a new resource from the same repo with **Docker Compose** and delete the old one.
+3. Domain: set it on the `app` service, port `8000` (the compose file declares `SERVICE_FQDN_APP_8000`).
 
-- A running Coolify instance connected to your VPS.
-- Your repo is connected as a public GitHub source.
-- Enough VPS resources:
-  - minimum recommended: 4 vCPU / 8 GB RAM / 20+ GB disk
-  - better for smoother model load: 8 vCPU / 16 GB RAM
+## 3) Environment variables
 
-## 3) Repo Files Required
+Set these in Coolify → **Environment Variables**. Everything else has a sensible default in the compose file.
 
-This repo now includes:
-- `Dockerfile`
-- `scripts/entrypoint.sh`
+| Variable | Value |
+|---|---|
+| `PUBLIC_BASE_URL` | `https://your-domain` (used in password-reset links) |
+| `ADMIN_EMAIL` | `albaz2000eg@gmail.com` (default) |
+| `SMTP_HOST` | `smtp.zoho.com` (default) — copy from your other project if it uses `smtp.zoho.eu` etc. |
+| `SMTP_PORT` | `465` (SSL, default) or `587` (STARTTLS) |
+| `SMTP_USER` | Zoho mailbox login |
+| `SMTP_PASSWORD` | Zoho app password |
+| `SMTP_FROM` | sender address (defaults to `SMTP_USER`) |
+| `SMTP_FROM_NAME` | `Mo-Baz` (default) |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET` | optional; enables Cloudflare Turnstile on register + forgot-password |
+| `HF_TOKEN` | only if model repos become private |
 
-No additional custom start command is needed in Coolify when Dockerfile mode is selected.
+Tuning (optional):
 
-## 4) Create the Coolify Resource
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_LOADED_MODELS` | `1` | models kept in RAM at once (LRU evicts the rest) |
+| `IDLE_UNLOAD_MINUTES` | `15` | unload a model after this long with no requests |
+| `RL_ANON_PER_MIN` / `RL_ANON_PER_DAY` | `3` / `20` | anonymous per-IP limits |
+| `RL_ANON_GLOBAL_PER_DAY` | `500` | all anonymous traffic combined |
+| `RL_USER_PER_MIN` / `RL_USER_PER_DAY` | `20` / `1000` | API token / signed-in user limits |
+| `HF_MODEL_REPOS` | 4 L3 repos | comma-separated model repos |
+| `DEFAULT_MODEL_ID` | `marbert-arabic-itsm-l3-categories` | |
 
-In Coolify:
-1. `Projects` -> select project -> `+ New Resource`
-2. Choose `Application`
-3. Source: your GitHub repo `bazokhan/arabic-itsm-server`
-4. Branch: `master` (or your target branch)
-5. Build Pack/Type: `Dockerfile` (not Nixpacks)
+## 4) First deploy
 
-## 5) Configure Ports and Domain
+1. Deploy. Build logs should stream; the container turns healthy within ~40 s.
+2. Open `/forgot`, enter `albaz2000eg@gmail.com`, and use the emailed link to set your admin password.
+   The admin account is created automatically with a random password on first start.
+3. Open `/`, send a ticket. The first request answers "warming up" while the model downloads (a few minutes, once) and loads; the page retries by itself.
+4. Check `/admin#monitoring`: memory should show the 2560 MB cap.
 
-Set:
-- Internal Port: `8000`
-- Public domain: your desired domain/subdomain
+## 5) Resource notes for 2 vCPU / 4 GB
 
-Why 8000?
-- The container exposes `8000`.
-- Uvicorn listens on `PORT` from Coolify; if unset it falls back to `8000`.
+- One MARBERT-size model needs roughly 1–1.3 GB RSS on CPU; ByT5 more. Keep `MAX_LOADED_MODELS=1`.
+- Inference runs one request at a time (`TORCH_NUM_THREADS=1`), others queue up to 20 s, then get `503`.
+- The research benchmark (`/admin#research`) loads two models in a separate process. Unload models first, or run it locally.
 
-## 6) Configure Environment Variables
+## 6) Backups
 
-Add these in Coolify Runtime Environment Variables:
+- `/admin#export` → CSV zip or full SQL dump (admin only; the dump contains password hashes).
+- Or on the VPS: `docker run --rm -v <project>_itsm_data:/data -v $PWD:/out alpine cp /data/db/itsm.db /out/`
 
-```env
-DEVICE=cpu
-MODEL_DIRS=/data/models
-HF_HOME=/data/hf_cache
-DEFAULT_MODEL_ID=marbert-arabic-itsm-l3-categories
-HF_MODEL_REPOS=albaz2000/marbert-arabic-itsm-l3-categories,albaz2000/arabert-arabic-itsm-l3-categories
-FORCE_MODEL_SYNC=0
-DB_PATH=/data/db/itsm.db
-```
+## 7) Updating models
 
-Optional:
-- `HF_TOKEN=<your_token>` only if models become private later.
-
-Notes:
-- `FORCE_MODEL_SYNC=0` keeps startup fast after first deploy (reuses persisted files).
-- Set `FORCE_MODEL_SYNC=1` temporarily if you need to force fresh model download.
-- If you are migrating from an older deployment that used `marbert-arabic-itsm-multitask`,
-  redeploy once with `FORCE_MODEL_SYNC=1` after updating `HF_MODEL_REPOS`, then set it
-  back to `0` on the next deploy.
-
-## 7) Add Persistent Storage (Important)
-
-Add a persistent volume in Coolify:
-- Mount path inside container: `/data`
-
-This keeps:
-- downloaded model files (`/data/models`)
-- Hugging Face cache (`/data/hf_cache`)
-- SQLite database (`/data/db/itsm.db`) — classification history, feedback, monitoring
-
-Without persistent storage, each restart re-downloads models AND loses the database.
-
-## 8) Deploy
-
-Click `Deploy`.
-
-Expected first deployment behavior:
-- image build completes
-- first container start may take several minutes (model download)
-- subsequent restarts are much faster if `/data` is persistent
-
-## 9) Verify Deployment
-
-After deployment, test:
-
-1. Health:
-```bash
-GET /api/health
-```
-Expected:
-- `profiles_count >= 1`
-- `default_model_id = marbert-arabic-itsm-l3-categories`
-
-2. Model list:
-```bash
-GET /api/models
-```
-Expected:
-- both model profiles listed
-
-3. UI pages:
-- `/models` — model catalog
-- `/models/marbert-arabic-itsm-l3-categories` — classify tickets
-- `/dashboard` — classification history, stats, charts
-- `/monitoring` — CPU/memory/visitor stats (auto-refreshes every 30s)
-- `/research` — run comparative evaluation and regenerate report artifacts
-- `/admin/export` — download database exports plus comparison artifacts
-
-## 10) Common Issues and Fixes
-
-### A) Container restart loop immediately
-
-Cause:
-- missing start command in Nixpacks mode.
-
-Fix:
-- use Dockerfile mode from this guide.
-
-### B) `No model profiles available`
-
-Cause:
-- models not downloaded or wrong `MODEL_DIRS`.
-
-Fix:
-- ensure `MODEL_DIRS=/data/models`
-- check logs for sync lines from entrypoint
-- verify persistent volume mounted at `/data`
-
-### C) Slow first response
-
-Cause:
-- first-time model load into RAM/CPU.
-
-Fix:
-- normal behavior; preload from `/models` UI or call preload endpoint.
-
-### D) Out-of-memory / container killed
-
-Fix:
-- increase VPS RAM
-- keep `DEVICE=cpu` unless you have GPU setup
-- load fewer models if needed (reduce `HF_MODEL_REPOS`)
-
-## 11) Updating Models
-
-If model repo contents change:
-1. set `FORCE_MODEL_SYNC=1`
-2. redeploy once
-3. set `FORCE_MODEL_SYNC=0` again
-
-## 12) Minimal Operational Checklist
-
-Before go-live:
-1. Dockerfile mode enabled
-2. internal port is `8000`
-3. env vars set (especially `MODEL_DIRS`, `DEFAULT_MODEL_ID`, `HF_MODEL_REPOS`, `DB_PATH`)
-4. persistent volume mounted at `/data` (covers models, hf_cache, AND the sqlite db)
-5. `/api/health` shows profiles
-6. inference tested from `/models` page
-7. `/dashboard` shows classification history after first classify
-8. `/admin/export` → test CSV, SQL, and comparison artifact downloads
-
-## 13) Data Backup Strategy
-
-The SQLite database at `DB_PATH` (for example `/data/itsm.db`) stores all classifications and feedback.
-
-**Option A — Download via UI**: go to `/admin/export` and click "Download SQL Backup"
-
-**Option B — Download via API**:
-```bash
-curl -o itsm_backup.sql https://your-domain/api/export/sql
-curl -o itsm_backup.zip https://your-domain/api/export/csv
-```
-
-Comparison artifacts are static files generated by `/research` runs:
+Delete the model folder from the volume (or the `.download_complete` marker inside it) and the next request re-downloads it:
 
 ```bash
-curl -o model_comparison_report.json https://your-domain/static/reports/model_comparison_report.json
-curl -o model_comparison_raw_predictions.csv https://your-domain/static/reports/model_comparison_raw_predictions.csv
-curl -o model_comparison_article.md https://your-domain/static/reports/model_comparison_article.md
+docker exec <container> rm /data/models/<model-name>/.download_complete
 ```
-
-**Option C — Direct copy** (from VPS):
-```bash
-docker cp <container_id>:/data/itsm.db ./itsm_backup.db
-```
-
-Recommend:
-- schedule Option B weekly via a cron job or Coolify scheduled task,
-- trigger `/research` benchmark after model updates to refresh the exported comparison artifacts.

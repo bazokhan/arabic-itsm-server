@@ -1,32 +1,17 @@
 """
 FastAPI server for multi-model Arabic ITSM ticket classification.
 
-API routes:
-  - GET  /api/models, /api/models/{id}/status, preload, unload
-  - POST /api/classify?model_id=<id>
-  - POST /api/classify/all
-  - GET  /api/classifications?limit=&offset=
-  - GET  /api/classifications/{id}
-  - POST /api/feedback
-  - GET  /api/stats
-  - GET  /api/monitoring
-  - GET  /api/export/csv  (ZIP with CSV)
-  - GET  /api/export/sql  (SQL dump)
-  - GET  /api/research/status
-  - POST /api/research/run
-  - GET  /api/health
+Public:   POST /api/classify, GET /api/models, GET /api/models/{id}/status, POST /api/feedback
+Account:  /api/auth/*, /api/tokens
+Admin:    history, stats, monitoring, export, research, model unload, classify/all
 
-Page routes:
-  - GET  /           -> redirect to /models
-  - GET  /models
-  - GET  /models/{model_id}
-  - GET  /research
-  - GET  /dashboard
-  - GET  /monitoring
-  - GET  /admin/export
+Models load lazily on the first request that needs them (downloaded into MODEL_DIRS on
+first use), at most MAX_LOADED_MODELS stay resident, and idle ones are unloaded after
+IDLE_UNLOAD_MINUTES.
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import gc
 import io
@@ -41,16 +26,18 @@ from pathlib import Path
 
 import psutil
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
-from starlette.middleware.base import BaseHTTPMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
 
+from app import auth, limits
 from app.database import (
     count_classifications,
     export_classifications_csv_rows,
     export_sql_dump,
+    get_classification,
     get_monitoring_history,
     get_stats,
     get_visitor_stats,
@@ -60,18 +47,21 @@ from app.database import (
     insert_monitoring_snapshot,
     insert_visitor,
     list_classifications,
-    get_classification,
     prune_monitoring_log,
 )
+from app.mailer import send_password_reset, smtp_configured
 
 load_dotenv()
 
 # ── Model state ────────────────────────────────────────────────────────────────
 _profiles: dict[str, dict] = {}
 _models: dict[str, object] = {}
+_last_used: dict[str, float] = {}
 _load_state: dict[str, dict] = {}
-_load_events: dict[str, threading.Event] = {}
 _state_lock = threading.RLock()
+# ponytail: one load at a time so two cold models never sit in RAM together on a small VPS.
+_load_lock = threading.Lock()
+_inference_sem: asyncio.Semaphore | None = None
 
 # ── Server metrics ─────────────────────────────────────────────────────────────
 _active_requests: int = 0
@@ -92,74 +82,63 @@ _research_state: dict[str, object] = {
 _research_lock = threading.RLock()
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
+def _max_loaded() -> int:
+    return max(1, _env_int("MAX_LOADED_MODELS", 1))
+
+
+def _idle_seconds() -> int:
+    return max(1, _env_int("IDLE_UNLOAD_MINUTES", 15)) * 60
+
+
+def _model_root() -> Path:
+    first = next((p.strip() for p in os.getenv("MODEL_DIRS", "models").split(";") if p.strip()), "models")
+    return Path(first)
+
+
 def _discover_profiles() -> dict[str, dict]:
     """
-    Discover model profiles from local directories and optional Hugging Face repo ids.
-    A local model profile is any directory containing heads.pt.
-
-    Discovery sources (in order):
-    1. MODEL_DIRS env var — semicolon-separated base directories scanned for subfolders
-    2. MULTITASK_MODEL_PATH env var — direct path to a single multi-task checkpoint
-    3. HF_MODEL_REPOS env var — comma-separated Hugging Face model repo ids
+    Discover model profiles. Nothing is downloaded here.
+    1. MODEL_DIRS — semicolon-separated dirs; each subfolder with heads.pt is a profile
+    2. MULTITASK_MODEL_PATH — direct path to one checkpoint
+    3. HF_MODEL_REPOS — comma-separated HF repo ids (downloaded on first use into MODEL_DIRS)
     """
-    raw_dirs = os.getenv("MODEL_DIRS", "")
-    dirs = [Path(p.strip()) for p in raw_dirs.split(";") if p.strip()]
-
+    dirs = [Path(p.strip()) for p in os.getenv("MODEL_DIRS", "").split(";") if p.strip()]
     profiles: dict[str, dict] = {}
-    used_ids: set[str] = set()
 
-    def _unique_model_id(raw_id: str) -> str:
-        model_id = raw_id.lower().replace(" ", "_")
-        if model_id in used_ids:
-            suffix = 2
-            while f"{model_id}_{suffix}" in used_ids:
-                suffix += 1
-            model_id = f"{model_id}_{suffix}"
-        used_ids.add(model_id)
-        return model_id
-
-    def _register(child: Path):
-        model_id = _unique_model_id(child.name)
-        profiles[model_id] = {
-            "id": model_id,
-            "name": child.name,
-            "path": str(child),
-            "description": f"Checkpoint at {child}",
-        }
+    def _register(path: Path):
+        model_id = path.name.lower().replace(" ", "_")
+        if model_id not in profiles:
+            profiles[model_id] = {"id": model_id, "name": path.name, "path": str(path), "hf_repo": None}
 
     for base in dirs:
-        if not base.exists() or not base.is_dir():
-            continue
-        for child in sorted(base.iterdir()):
-            if not child.is_dir():
-                continue
-            if not (child / "heads.pt").exists():
-                continue
-            _register(child)
+        if base.is_dir():
+            for child in sorted(base.iterdir()):
+                if child.is_dir() and (child / "heads.pt").exists():
+                    _register(child)
 
-    # Optional: single-path shortcut for the multi-task production model
-    multitask_path = os.getenv("MULTITASK_MODEL_PATH", "").strip()
-    if multitask_path:
-        mt = Path(multitask_path)
-        if mt.is_dir() and (mt / "heads.pt").exists() and str(mt) not in {
-            p["path"] for p in profiles.values()
-        }:
-            _register(mt)
+    mt = os.getenv("MULTITASK_MODEL_PATH", "").strip()
+    if mt and (Path(mt) / "heads.pt").exists():
+        _register(Path(mt))
 
-    raw_hf_repos = os.getenv("HF_MODEL_REPOS", "")
-    for repo_id in [r.strip() for r in raw_hf_repos.split(",") if r.strip()]:
-        base_name = repo_id.rsplit("/", 1)[-1]
-        normalized_id = base_name.lower().replace(" ", "_")
-        if normalized_id in profiles:
-            continue
-        model_id = _unique_model_id(base_name)
-        profiles[model_id] = {
-            "id": model_id,
-            "name": base_name,
-            "path": repo_id,
-            "description": f"Hugging Face model repo {repo_id}",
-        }
-
+    for repo_id in [r.strip() for r in os.getenv("HF_MODEL_REPOS", "").split(",") if r.strip()]:
+        name = repo_id.rsplit("/", 1)[-1]
+        model_id = name.lower().replace(" ", "_")
+        if model_id in profiles:
+            profiles[model_id]["hf_repo"] = repo_id
+        else:
+            profiles[model_id] = {
+                "id": model_id,
+                "name": name,
+                "path": str(_model_root() / name),
+                "hf_repo": repo_id,
+            }
     return profiles
 
 
@@ -167,15 +146,7 @@ def _default_model_id() -> str:
     env_default = os.getenv("DEFAULT_MODEL_ID")
     if env_default and env_default in _profiles:
         return env_default
-    if _profiles:
-        return next(iter(_profiles))
-    return ""
-
-
-def _get_model(model_id: str):
-    if model_id not in _profiles:
-        raise HTTPException(status_code=404, detail=f"Unknown model_id: {model_id}")
-    return _ensure_model_loaded(model_id, wait=True)
+    return next(iter(_profiles), "")
 
 
 def _set_state(model_id: str, *, status: str, progress: int, message: str, error: str | None = None):
@@ -190,97 +161,139 @@ def _set_state(model_id: str, *, status: str, progress: int, message: str, error
             "loaded": model_id in _models,
             "error": error,
             "updated_at": now,
-            "started_at": current.get("started_at", now),
+            "started_at": current.get("started_at", now) if status == "loading" else now,
         }
 
 
-def _load_model_sync(model_id: str):
+def _unload(model_id: str) -> bool:
     with _state_lock:
-        if model_id in _models:
-            _set_state(model_id, status="ready", progress=100, message="Model already loaded")
-            event = _load_events.get(model_id)
-            if event:
-                event.set()
-            return _models[model_id]
-        state = _load_state.get(model_id, {})
-        if state.get("status") == "loading":
-            return None
-        _load_state[model_id] = {
-            "model_id": model_id,
-            "status": "loading",
-            "progress": 5,
-            "message": "Queued for loading",
-            "loaded": False,
-            "error": None,
-            "started_at": time.time(),
-            "updated_at": time.time(),
-        }
-        _load_events[model_id] = threading.Event()
+        if model_id not in _models:
+            return False
+        del _models[model_id]
+        _last_used.pop(model_id, None)
+        _load_state.pop(model_id, None)
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    print(f"[models] unloaded {model_id}", flush=True)
+    return True
+
+
+def _ensure_local_files(profile: dict) -> str:
+    """Download the HF snapshot into MODEL_DIRS once; reuse it afterwards (volume cache)."""
+    local = Path(profile["path"])
+    repo = profile.get("hf_repo")
+    if not repo:
+        return str(local)
+    marker = local / ".download_complete"
+    if marker.exists() and (local / "heads.pt").exists():
+        return str(local)
+    from huggingface_hub import snapshot_download
 
     try:
-        _set_state(model_id, status="loading", progress=15, message="Preparing classifier")
-        from app.classifier import CheckpointClassifier
-
-        _set_state(model_id, status="loading", progress=35, message="Loading checkpoint files")
-        device = os.getenv("DEVICE", None)
-        profile = _profiles[model_id]
-        model = CheckpointClassifier(model_path=profile["path"], device=device)
-        _set_state(model_id, status="loading", progress=85, message="Finalizing model state")
-        with _state_lock:
-            _models[model_id] = model
-        _set_state(model_id, status="ready", progress=100, message="Model loaded")
-        with _state_lock:
-            event = _load_events.get(model_id)
-            if event:
-                event.set()
-        return model
-    except Exception as exc:
-        _set_state(model_id, status="error", progress=100, message="Model loading failed", error=str(exc))
-        with _state_lock:
-            event = _load_events.get(model_id)
-            if event:
-                event.set()
-        raise
+        snapshot_download(repo_id=repo, repo_type="model", local_dir=str(local))
+        marker.write_text("ok\n", encoding="utf-8")
+    except Exception:
+        if not (local / "heads.pt").exists():
+            raise
+        print(f"[warn] HF sync failed for {repo}; using existing local files", flush=True)
+    return str(local)
 
 
-def _ensure_model_loaded(model_id: str, wait: bool):
+def _load_model_blocking(model_id: str) -> None:
+    """Runs in a worker thread. Evicts LRU models first so memory stays bounded."""
+    with _load_lock:
+        if model_id in _models:
+            return
+        try:
+            while len(_models) >= _max_loaded():
+                with _state_lock:
+                    lru = min(_models, key=lambda m: _last_used.get(m, 0))
+                _unload(lru)
+
+            profile = _profiles[model_id]
+            _set_state(model_id, status="loading", progress=15,
+                       message="Fetching model files (first use downloads them once)")
+            path = _ensure_local_files(profile)
+
+            _set_state(model_id, status="loading", progress=60, message="Loading weights into memory")
+            from app.classifier import CheckpointClassifier
+
+            try:
+                import torch
+                torch.set_num_threads(max(1, _env_int("TORCH_NUM_THREADS", 1)))
+            except Exception:
+                pass
+            model = CheckpointClassifier(model_path=path, device=os.getenv("DEVICE") or None)
+            with _state_lock:
+                _models[model_id] = model
+                _last_used[model_id] = time.time()
+            _set_state(model_id, status="ready", progress=100, message="Model loaded")
+            print(f"[models] loaded {model_id}", flush=True)
+        except Exception as exc:
+            print(f"[error] loading {model_id} failed: {exc}", flush=True)
+            _set_state(model_id, status="error", progress=100, message="Model loading failed", error=str(exc))
+
+
+def _start_load(model_id: str) -> None:
+    with _state_lock:
+        if model_id in _models or _load_state.get(model_id, {}).get("status") == "loading":
+            return
+        _load_state[model_id] = {
+            "model_id": model_id, "status": "loading", "progress": 5,
+            "message": "Queued for loading", "loaded": False, "error": None,
+            "started_at": time.time(), "updated_at": time.time(),
+        }
+    threading.Thread(target=_load_model_blocking, args=(model_id,), daemon=True).start()
+
+
+def _status_of(model_id: str) -> dict:
     with _state_lock:
         if model_id in _models:
-            return _models[model_id]
-        state = _load_state.get(model_id, {})
-        loading = state.get("status") == "loading"
+            last = _last_used.get(model_id, time.time())
+            return {
+                "model_id": model_id, "status": "ready", "progress": 100, "message": "Model loaded",
+                "loaded": True, "error": None,
+                "idle_unload_in_sec": max(0, int(last + _idle_seconds() - time.time())),
+            }
+        state = _load_state.get(model_id)
+    if state:
+        return {**state, "idle_unload_in_sec": None}
+    return {"model_id": model_id, "status": "idle", "progress": 0, "message": "Not loaded. It loads on the first request.",
+            "loaded": False, "error": None, "idle_unload_in_sec": None}
 
-    if not loading:
-        model = _load_model_sync(model_id)
+
+def _get_ready_model(model_id: str):
+    """Return the loaded model, or kick off loading and answer 503 + Retry-After."""
+    if model_id not in _profiles:
+        raise HTTPException(status_code=404, detail=f"Unknown model_id: {model_id}")
+    with _state_lock:
+        model = _models.get(model_id)
         if model is not None:
+            _last_used[model_id] = time.time()
             return model
-
-    if not wait:
-        return None
-
-    with _state_lock:
-        event = _load_events.get(model_id)
-    if event:
-        event.wait()
-    with _state_lock:
-        if model_id in _models:
-            return _models[model_id]
-        failure = _load_state.get(model_id, {})
+        failed = _load_state.get(model_id, {}).get("status") == "error"
+    if failed:
+        _load_state.pop(model_id, None)  # allow a retry on the next request
+    _start_load(model_id)
+    status = _status_of(model_id)
     raise HTTPException(
-        status_code=500,
-        detail=f"Failed to load model {model_id}: {failure.get('error', 'unknown error')}",
+        status_code=503,
+        detail={**status, "message": "Model is warming up. Retry shortly."},
+        headers={"Retry-After": "5"},
     )
 
 
-def _start_background_load(model_id: str):
-    def _runner():
-        try:
-            _ensure_model_loaded(model_id, wait=True)
-        except Exception:
-            return
-
-    t = threading.Thread(target=_runner, daemon=True)
-    t.start()
+def _reap_idle_models() -> None:
+    cutoff = time.time() - _idle_seconds()
+    with _state_lock:
+        idle = [m for m in _models if _last_used.get(m, 0) < cutoff]
+    for m in idle:
+        _unload(m)
 
 
 def _update_research_state(**kwargs):
@@ -447,41 +460,37 @@ def _start_research_benchmark(
     return True
 
 
+
 # ── Lifespan ───────────────────────────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    import asyncio
-
-    # 1. Initialize database
+    global _profiles, _inference_sem
     init_db()
-    print("[ok] SQLite database initialized")
+    auth.ensure_admin_user()
+    print("[ok] SQLite database initialized", flush=True)
 
-    # 2. Discover model profiles
-    global _profiles
     _profiles = _discover_profiles()
-    if _profiles:
-        print(f"[ok] Discovered {len(_profiles)} model profile(s)")
-    else:
-        print("[warn] No model profiles discovered")
-        print("       Put checkpoints under models/ or set MODEL_DIRS")
+    print(f"[ok] {len(_profiles)} model profile(s): {', '.join(_profiles) or 'none'}", flush=True)
+    _inference_sem = asyncio.Semaphore(1)
 
-    # 3. Start background monitoring task (every 60s)
-    async def _monitoring_loop():
+    async def _housekeeping_loop():
         while True:
             await asyncio.sleep(60)
             try:
-                proc = psutil.Process()
+                _reap_idle_models()
+                limits.prune()
+                auth.cleanup_expired()
                 cpu = psutil.cpu_percent(interval=None)
-                mem = proc.memory_info().rss / (1024 * 1024)
+                mem = psutil.Process().memory_info().rss / (1024 * 1024)
                 with _active_requests_lock:
                     active = _active_requests
                 insert_monitoring_snapshot(cpu, mem, active)
                 prune_monitoring_log(keep_hours=48)
             except Exception as exc:
-                print(f"[warn] Monitoring snapshot failed: {exc}")
+                print(f"[warn] housekeeping failed: {exc}", flush=True)
 
-    task = asyncio.create_task(_monitoring_loop())
+    task = asyncio.create_task(_housekeeping_loop())
     yield
     task.cancel()
     try:
@@ -493,126 +502,63 @@ async def lifespan(app: FastAPI):
 # ── App ────────────────────────────────────────────────────────────────────────
 
 _OPENAPI_TAGS = [
-    {
-        "name": "Models",
-        "description": "Discover, preload, and unload Arabic ITSM classifier checkpoints.",
-    },
-    {
-        "name": "Inference",
-        "description": (
-            "Classify Arabic IT service-management tickets. "
-            "Each ticket is described by an Arabic title and optional description. "
-            "Predictions cover up to 5 hierarchical tasks: **L1** (category), **L2** (sub-category), "
-            "**L3** (leaf category), **Priority**, and **Sentiment**."
-        ),
-    },
-    {
-        "name": "History",
-        "description": "Browse the persisted classification log stored in SQLite.",
-    },
-    {
-        "name": "Feedback",
-        "description": "Thumbs-up / thumbs-down ratings attached to classification records.",
-    },
-    {
-        "name": "Stats",
-        "description": "Aggregated usage and accuracy statistics.",
-    },
-    {
-        "name": "Monitoring",
-        "description": "Live CPU/memory metrics and 24 h history.",
-    },
-    {
-        "name": "Export",
-        "description": "Download the full classification database as CSV (zip) or SQL dump.",
-    },
-    {
-        "name": "Research",
-        "description": "Trigger an offline benchmark comparing two model checkpoints and regenerate research artefacts.",
-    },
-    {
-        "name": "Health",
-        "description": "Lightweight liveness probe.",
-    },
+    {"name": "Inference", "description": "Classify Arabic IT service-management tickets (public, rate limited)."},
+    {"name": "Models", "description": "List models and their load state. Models load automatically on first request."},
+    {"name": "Feedback", "description": "Thumbs-up / thumbs-down on a classification."},
+    {"name": "Account", "description": "Register, login, password reset (browser session cookie)."},
+    {"name": "Tokens", "description": "Personal API tokens (7-day expiry) for higher rate limits."},
+    {"name": "Admin", "description": "Admin-only: history, stats, monitoring, export, research, model unload."},
+    {"name": "Health", "description": "Liveness probe."},
 ]
 
 _API_DESCRIPTION = """\
-## Arabic ITSM Classifier — REST API
-
-Multi-model inference server for classifying **Arabic IT service-management tickets** into hierarchical categories.
+Classify **Arabic IT service-management tickets** into hierarchical categories (L1 / L2 / L3,
+plus priority and sentiment when the checkpoint has those heads).
 
 ### Authentication
-No authentication is required for local or development deployments.
+* **Anonymous** — no header needed. Strict per-IP limits.
+* **API token** — create one at `/account`, then send `Authorization: Bearer itsm_...`.
+  Tokens expire after 7 days.
 
-### Ticket format
-All inference endpoints accept an `application/json` body with:
-- `title_ar` — Arabic ticket title *(required)*
-- `description_ar` — Arabic ticket body text *(optional, improves accuracy)*
+### Rate limits
+| Caller | Per minute | Per day |
+|---|---|---|
+| Anonymous (per IP) | 3 | 20 |
+| API token / signed-in user | 20 | 1000 |
 
-### Prediction tasks
-| Task | Labels | Description |
-|------|--------|-------------|
-| `l1` | 6  | Top-level service category |
-| `l2` | 16 | Sub-category |
-| `l3` | 48 | Leaf category |
-| `priority` | 5  | Ticket urgency |
-| `sentiment` | 4  | Requester sentiment |
+Over the limit → `429` with a `Retry-After` header.
 
-Each task result includes `label` (top prediction) and `top_k` (ranked alternatives with confidence scores).
+### Cold models
+Models load on demand and unload after a period of inactivity. If the model is cold,
+`POST /api/classify` returns `503` with `Retry-After: 5` and a `progress` value — retry until it answers.
 
-### Model discovery
-Checkpoint directories are discovered at startup from the `MODEL_DIRS` environment variable.
-Use `GET /api/models` to list available checkpoints and their load state.
-
-### Web UI pages
-| Path | Description |
-|------|-------------|
-| `/models` | Model gallery |
-| `/models/{id}` | Single-model classify form |
-| `/dashboard` | Classification history dashboard |
-| `/monitoring` | CPU / memory monitoring |
-| `/admin/export` | Data export |
-| `/research` | Offline benchmark runner |
-
-### OpenAPI spec
-- **Swagger UI** → `/swagger`
-- **ReDoc** → `/redoc`
-- **JSON spec** → `/openapi.json`
+Human-friendly guide with examples: **`/docs`**.
 """
 
 app = FastAPI(
-    title="Arabic ITSM Classifier",
+    title="Arabic ITSM Classifier API",
     description=_API_DESCRIPTION,
-    version="3.0.0",
+    version="4.0.0",
     lifespan=lifespan,
     docs_url="/swagger",
     redoc_url="/redoc",
     openapi_url="/openapi.json",
     openapi_tags=_OPENAPI_TAGS,
-    contact={
-        "name": "Arabic ITSM Project",
-        "url": "https://huggingface.co/albaz2000",
-    },
-    license_info={
-        "name": "MIT",
-    },
+    contact={"name": "Mo-Baz", "url": "https://huggingface.co/albaz2000"},
+    license_info={"name": "MIT"},
 )
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.mount("/assets", StaticFiles(directory="assets"), name="assets")
 
 
-# ── Visitor middleware ─────────────────────────────────────────────────────────
-
 class VisitorMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         global _active_requests
-        # Skip static asset requests to reduce noise
-        if not request.url.path.startswith("/static") and not request.url.path.startswith("/assets"):
-            ip = request.client.host if request.client else "unknown"
-            user_agent = request.headers.get("user-agent", "")
+        path = request.url.path
+        if not path.startswith(("/static", "/assets", "/api/health", "/api/models")):
             try:
-                insert_visitor(ip, request.url.path, user_agent)
+                insert_visitor(auth.client_ip(request), path, request.headers.get("user-agent", "")[:300])
             except Exception:
                 pass
         with _active_requests_lock:
@@ -622,26 +568,28 @@ class VisitorMiddleware(BaseHTTPMiddleware):
         finally:
             with _active_requests_lock:
                 _active_requests -= 1
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("X-Frame-Options", "DENY")
         return response
 
 
 app.add_middleware(VisitorMiddleware)
 
 
-# ── Pydantic models — request bodies ──────────────────────────────────────────
+# ── Request bodies ─────────────────────────────────────────────────────────────
 
 class TicketIn(BaseModel):
-    title_ar: str
-    description_ar: str = ""
+    title_ar: str = Field(..., min_length=1, max_length=300, description="Arabic ticket title")
+    description_ar: str = Field("", max_length=2000, description="Arabic ticket body (optional, improves accuracy)")
+    website: str | None = Field(None, description="Leave empty (bot trap).", json_schema_extra={"deprecated": True})
 
     model_config = {
         "json_schema_extra": {
-            "examples": [
-                {
-                    "title_ar": "مشكلة في الاتصال بالإنترنت",
-                    "description_ar": "لا يمكنني الاتصال بالإنترنت منذ الصباح، الشبكة ظاهرة لكن لا يوجد اتصال فعلي.",
-                }
-            ]
+            "examples": [{
+                "title_ar": "مشكلة في الاتصال بالإنترنت",
+                "description_ar": "لا يمكنني الاتصال بالإنترنت منذ الصباح، الشبكة ظاهرة لكن لا يوجد اتصال فعلي.",
+            }]
         }
     }
 
@@ -649,21 +597,35 @@ class TicketIn(BaseModel):
 class FeedbackIn(BaseModel):
     classification_id: int
     thumbs: str
-    comment: str | None = None
-    email: str | None = None
+    comment: str | None = Field(None, max_length=1000)
+    email: str | None = Field(None, max_length=254)
 
-    model_config = {
-        "json_schema_extra": {
-            "examples": [
-                {
-                    "classification_id": 42,
-                    "thumbs": "up",
-                    "comment": "Accurate category, very helpful.",
-                    "email": None,
-                }
-            ]
-        }
-    }
+
+class CredentialsIn(BaseModel):
+    email: str = Field(..., max_length=254)
+    password: str = Field(..., max_length=128)
+    website: str | None = None
+    turnstile_token: str | None = None
+
+
+class ForgotIn(BaseModel):
+    email: str = Field(..., max_length=254)
+    website: str | None = None
+    turnstile_token: str | None = None
+
+
+class ResetIn(BaseModel):
+    token: str = Field(..., max_length=200)
+    password: str = Field(..., max_length=128)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(..., max_length=128)
+    new_password: str = Field(..., max_length=128)
+
+
+class TokenIn(BaseModel):
+    name: str = Field("token", max_length=60)
 
 
 class ResearchRunIn(BaseModel):
@@ -676,672 +638,436 @@ class ResearchRunIn(BaseModel):
     model_a_path: str | None = None
     model_b_path: str | None = None
 
-    model_config = {
-        "json_schema_extra": {
-            "examples": [
-                {
-                    "split_name": "test",
-                    "limit": 500,
-                    "model_a_id": "marbert-arabic-itsm-l3-categories",
-                    "model_b_id": "arabert-arabic-itsm-l3-categories",
-                }
-            ]
-        }
-    }
+
+def _honeypot(value: str | None) -> None:
+    if value:
+        raise HTTPException(status_code=400, detail="Bad request.")
 
 
-# ── Pydantic models — responses ────────────────────────────────────────────────
+# ── Public: models ─────────────────────────────────────────────────────────────
 
-class ModelProfileItem(BaseModel):
-    id: str
-    name: str
-    path: str
-    description: str
-    loaded: bool
-    status: str
-    progress: int
-    tasks: list[str]
-
-
-class ModelListResponse(BaseModel):
-    default_model_id: str
-    models: list[ModelProfileItem]
-
-
-class ModelStatusResponse(BaseModel):
-    model_id: str
-    status: str
-    progress: int
-    message: str
-    loaded: bool
-    error: str | None = None
-
-
-class PreloadResponse(BaseModel):
-    model_id: str
-    status: str
-    progress: int
-    message: str
-    loaded: bool
-    error: str | None = None
-
-
-class UnloadResponse(BaseModel):
-    model_id: str
-    status: str
-    message: str
-
-
-class TopKEntry(BaseModel):
-    label: str
-    prob: float
-
-
-class TaskPrediction(BaseModel):
-    label: str
-    confidence: float
-    top3: list[TopKEntry]
-
-
-class ClassifyResponse(BaseModel):
-    model_id: str
-    tasks: list[str]
-    latency_ms: float
-    api_time_ms: float
-    classification_id: int | None = None
-    l1: TaskPrediction | None = None
-    l2: TaskPrediction | None = None
-    l3: TaskPrediction | None = None
-    priority: TaskPrediction | None = None
-    sentiment: TaskPrediction | None = None
-
-    model_config = {"extra": "allow"}
-
-
-class ClassifyAllResponse(BaseModel):
-    count: int
-    results: list[ClassifyResponse]
-
-
-class ClassificationRecord(BaseModel):
-    id: int
-    ticket_title: str
-    ticket_text: str | None = None
-    model_id: str
-    model_response: dict
-    api_time_ms: float | None = None
-    inference_time_ms: float | None = None
-    created_at: str
-
-    model_config = {"extra": "allow"}
-
-
-class ClassificationListResponse(BaseModel):
-    total: int
-    limit: int
-    offset: int
-    items: list[ClassificationRecord]
-
-
-class FeedbackResponse(BaseModel):
-    feedback_id: int
-    status: str
-
-
-class HealthResponse(BaseModel):
-    status: str
-    profiles_count: int
-    loaded_models_count: int
-    default_model_id: str
-
-
-class ResearchStatusResponse(BaseModel):
-    status: str
-    started_at: float | None = None
-    finished_at: float | None = None
-    return_code: int | None = None
-    message: str
-    last_run_cmd: str | None = None
-    last_run_duration_sec: float | None = None
-    log_tail: list[str]
-
-    model_config = {"extra": "allow"}
-
-
-class ResearchRunResponse(BaseModel):
-    accepted: bool
-    message: str
-    status: ResearchStatusResponse
-
-
-# ── Model management routes ────────────────────────────────────────────────────
-
-@app.get(
-    "/api/models",
-    tags=["Models"],
-    summary="List available model profiles",
-    response_model=ModelListResponse,
-    responses={200: {"description": "All discovered checkpoints with their current load state."}},
-)
+@app.get("/api/models", tags=["Models"], summary="List models and load state")
 async def list_models():
     items = []
     for model_id, profile in _profiles.items():
-        loaded = model_id in _models
-        tasks: list[str] = []
-        status = "idle"
-        progress = 0
-        state = _load_state.get(model_id, {})
-        if state:
-            status = state.get("status", "idle")
-            progress = int(state.get("progress", 0))
-        if loaded:
-            tasks = _models[model_id].tasks
-            status = "ready"
-            progress = 100
-        items.append(
-            {
-                "id": profile["id"],
-                "name": profile["name"],
-                "path": profile["path"],
-                "description": profile["description"],
-                "loaded": loaded,
-                "status": status,
-                "progress": progress,
-                "tasks": tasks,
-            }
-        )
-    return {"default_model_id": _default_model_id(), "models": items}
+        st = _status_of(model_id)
+        model = _models.get(model_id)
+        items.append({
+            "id": model_id,
+            "name": profile["name"],
+            "hf_repo": profile.get("hf_repo"),
+            "loaded": st["loaded"],
+            "status": st["status"],
+            "progress": st["progress"],
+            "idle_unload_in_sec": st.get("idle_unload_in_sec"),
+            "tasks": getattr(model, "tasks", []) if model else [],
+        })
+    return {
+        "default_model_id": _default_model_id(),
+        "max_loaded_models": _max_loaded(),
+        "idle_unload_minutes": _idle_seconds() // 60,
+        "models": items,
+    }
 
 
-@app.get(
-    "/api/models/{model_id}/status",
-    tags=["Models"],
-    summary="Get model loading status",
-    response_model=ModelStatusResponse,
-    responses={
-        200: {"description": "Current load state (idle | loading | ready | error) with progress 0-100."},
-        404: {"description": "Unknown model_id."},
-    },
-)
+@app.get("/api/models/{model_id}/status", tags=["Models"], summary="Model load status (poll while warming up)")
 async def model_status(model_id: str):
     if model_id not in _profiles:
         raise HTTPException(status_code=404, detail=f"Unknown model_id: {model_id}")
-    with _state_lock:
-        if model_id in _models:
-            return {
-                "model_id": model_id,
-                "status": "ready",
-                "progress": 100,
-                "message": "Model loaded",
-                "loaded": True,
-                "error": None,
-            }
-        state = _load_state.get(model_id)
-    if state:
-        return state
-    return {
-        "model_id": model_id,
-        "status": "idle",
-        "progress": 0,
-        "message": "Not loaded yet",
-        "loaded": False,
-        "error": None,
-    }
+    return _status_of(model_id)
 
 
-@app.post(
-    "/api/models/{model_id}/preload",
-    tags=["Models"],
-    summary="Start model loading in background",
-    response_model=PreloadResponse,
-    responses={
-        200: {"description": "Load started (or already in progress / already loaded)."},
-        404: {"description": "Unknown model_id."},
-    },
-)
-async def preload_model(model_id: str):
+@app.post("/api/models/{model_id}/unload", tags=["Admin"], summary="Unload a model from memory (admin)")
+async def unload_model(model_id: str, _admin=Depends(auth.require_admin)):
     if model_id not in _profiles:
         raise HTTPException(status_code=404, detail=f"Unknown model_id: {model_id}")
-    with _state_lock:
-        if model_id in _models:
-            return {
-                "model_id": model_id,
-                "status": "ready",
-                "progress": 100,
-                "message": "Model already loaded",
-                "loaded": True,
-                "error": None,
-            }
-        state = _load_state.get(model_id, {})
-        if state.get("status") == "loading":
-            return state
-    _start_background_load(model_id)
-    return {
-        "model_id": model_id,
-        "status": "loading",
-        "progress": 5,
-        "message": "Loading started",
-        "loaded": False,
-        "error": None,
-    }
+    done = _unload(model_id)
+    return {"model_id": model_id, "status": "idle", "message": "Model unloaded" if done else "Model was not loaded"}
 
 
-@app.post(
-    "/api/models/{model_id}/unload",
-    tags=["Models"],
-    summary="Unload model from memory (free RAM/VRAM)",
-    response_model=UnloadResponse,
-    responses={
-        200: {"description": "Model unloaded; GPU/CPU memory freed."},
-        404: {"description": "Unknown model_id."},
-    },
-)
-async def unload_model(model_id: str):
-    if model_id not in _profiles:
-        raise HTTPException(status_code=404, detail=f"Unknown model_id: {model_id}")
-    with _state_lock:
-        if model_id not in _models:
-            return {"model_id": model_id, "status": "idle", "message": "Model was not loaded"}
-        del _models[model_id]
-        _load_state.pop(model_id, None)
-        _load_events.pop(model_id, None)
-    gc.collect()
+# ── Public: inference ──────────────────────────────────────────────────────────
+
+async def _predict(clf, body: TicketIn) -> dict:
+    assert _inference_sem is not None
     try:
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:
-        pass
-    return {"model_id": model_id, "status": "idle", "message": "Model unloaded from memory"}
+        await asyncio.wait_for(_inference_sem.acquire(), timeout=20)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="Server busy, retry shortly.", headers={"Retry-After": "3"})
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, clf.predict, body.title_ar, body.description_ar)
+    finally:
+        _inference_sem.release()
 
-
-# ── Inference routes ───────────────────────────────────────────────────────────
 
 @app.post(
     "/api/classify",
     tags=["Inference"],
-    summary="Classify an Arabic ticket with a selected model",
-    response_model=ClassifyResponse,
+    summary="Classify an Arabic ticket",
     responses={
-        200: {"description": "Predictions for all tasks supported by the chosen checkpoint."},
-        400: {"description": "Empty title_ar."},
-        404: {"description": "Unknown model_id."},
-        500: {"description": "Model failed to load."},
-        503: {"description": "No model profiles available."},
+        429: {"description": "Rate limit exceeded (see Retry-After)."},
+        503: {"description": "Model warming up (see Retry-After and detail.progress) or server busy."},
     },
 )
 async def classify(
     body: TicketIn,
-    model_id: str | None = Query(default=None, description="Checkpoint ID from `/api/models`. Defaults to the server default."),
+    request: Request,
+    response: Response,
+    model_id: str | None = Query(default=None, description="Model id from `/api/models`. Defaults to the server default."),
 ):
-    import asyncio
-
     api_start = time.perf_counter()
-
+    _honeypot(body.website)
     if not body.title_ar.strip():
         raise HTTPException(status_code=400, detail="title_ar must not be empty")
+    ident = auth.identify(request)
 
-    target_model = model_id or _default_model_id()
-    if not target_model:
+    target = model_id or _default_model_id()
+    if not target:
         raise HTTPException(status_code=503, detail="No model profiles available")
+    if target in _profiles and target not in _models and ident["kind"] != "admin":
+        # cold loads are expensive: cap how often one caller can trigger them
+        if _load_state.get(target, {}).get("status") != "loading":
+            limits.check(f"warm:{ident['key']}", 4 if ident["kind"] == "anon" else 12, 3600)
+    clf = _get_ready_model(target)  # 503 while warming up; polling is not counted against quota
 
-    clf = _get_model(target_model)
+    remaining = limits.check_inference(ident)
+    if remaining >= 0:
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
 
-    # Run blocking CPU/GPU inference in a thread so the event loop is not stalled
-    loop = asyncio.get_event_loop()
     try:
-        result = await loop.run_in_executor(None, clf.predict, body.title_ar, body.description_ar)
+        result = await _predict(clf, body)
+    except HTTPException:
+        raise
     except Exception as exc:
-        print(f"[error] Inference failed for model {target_model}: {exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Inference error: {exc}")
+        print(f"[error] inference failed for {target}: {exc}", flush=True)
+        raise HTTPException(status_code=500, detail="Inference error")
+    with _state_lock:
+        _last_used[target] = time.time()
 
-    result["model_id"] = target_model
+    result["model_id"] = target
     result["tasks"] = clf.tasks
-
-    api_time_ms = round((time.perf_counter() - api_start) * 1000, 1)
-    result["api_time_ms"] = api_time_ms
-
-    # Persist to DB (non-blocking — DB failure must never kill a classify)
+    result["api_time_ms"] = round((time.perf_counter() - api_start) * 1000, 1)
     try:
-        cid = insert_classification(
+        result["classification_id"] = insert_classification(
             ticket_title=body.title_ar,
             ticket_text=body.description_ar,
-            model_id=target_model,
+            model_id=target,
             model_response=result,
-            api_time_ms=api_time_ms,
+            api_time_ms=result["api_time_ms"],
             inference_time_ms=float(result.get("latency_ms", 0)),
         )
-        result["classification_id"] = cid
     except Exception as exc:
-        print(f"[warn] DB insert failed: {exc}")
+        print(f"[warn] DB insert failed: {exc}", flush=True)
         result["classification_id"] = None
-
     return result
 
 
-@app.post(
-    "/api/classify/all",
-    tags=["Inference"],
-    summary="Classify one ticket with every discovered model",
-    response_model=ClassifyAllResponse,
-    responses={
-        200: {"description": "Array of per-model prediction results."},
-        400: {"description": "Empty title_ar."},
-        503: {"description": "No model profiles available."},
-    },
-)
-async def classify_all(body: TicketIn):
-    import asyncio
-
-    if not body.title_ar.strip():
-        raise HTTPException(status_code=400, detail="title_ar must not be empty")
-    if not _profiles:
-        raise HTTPException(status_code=503, detail="No model profiles available")
-
-    loop = asyncio.get_event_loop()
+@app.post("/api/classify/all", tags=["Admin"], summary="Classify with every model (admin, slow)")
+async def classify_all(body: TicketIn, _admin=Depends(auth.require_admin)):
     results = []
     for mid in _profiles:
-        clf = _get_model(mid)
-        try:
-            result = await loop.run_in_executor(None, clf.predict, body.title_ar, body.description_ar)
-        except Exception as exc:
-            print(f"[error] Inference failed for model {mid}: {exc}", flush=True)
-            raise HTTPException(status_code=500, detail=f"Inference error (model {mid}): {exc}")
+        # admin path: wait for each model to load in turn (evicting the previous one)
+        await asyncio.get_running_loop().run_in_executor(None, _load_model_blocking, mid)
+        clf = _models.get(mid)
+        if clf is None:
+            results.append({"model_id": mid, "error": _status_of(mid).get("error")})
+            continue
+        result = await _predict(clf, body)
         result["model_id"] = mid
         result["tasks"] = clf.tasks
         results.append(result)
     return {"count": len(results), "results": results}
 
 
-# ── Classification history routes ──────────────────────────────────────────────
+@app.post("/api/feedback", tags=["Feedback"], summary="Thumbs up/down on a classification")
+async def api_feedback(body: FeedbackIn, request: Request):
+    limits.check(f"fb:{auth.client_ip(request)}", 10, 60)
+    if body.thumbs not in ("up", "down"):
+        raise HTTPException(status_code=400, detail="thumbs must be 'up' or 'down'")
+    try:
+        fid = insert_feedback(body.classification_id, body.thumbs, body.comment, body.email)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Unknown classification_id")
+    return {"feedback_id": fid, "status": "ok"}
 
-@app.get(
-    "/api/classifications",
-    tags=["History"],
-    summary="Paginated classification history",
-    response_model=ClassificationListResponse,
-    responses={200: {"description": "Page of classification records with total count."}},
-)
+
+# ── Account ────────────────────────────────────────────────────────────────────
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        auth.SESSION_COOKIE, token, max_age=auth.SESSION_TTL, httponly=True,
+        secure=os.getenv("COOKIE_SECURE", "1") == "1", samesite="lax", path="/",
+    )
+
+
+def _public_base(request: Request) -> str:
+    return os.getenv("PUBLIC_BASE_URL", "").rstrip("/") or str(request.base_url).rstrip("/")
+
+
+@app.get("/api/config", tags=["Account"], summary="Public UI config + caller's identity and quota")
+async def api_config(request: Request):
+    try:
+        ident = auth.identify(request)
+    except HTTPException:
+        ident = {"kind": "anon", "key": f"ip:{auth.client_ip(request)}", "user": None}
+    t = limits.tiers()
+    tier = t["anonymous"] if ident["kind"] == "anon" else t["user"]
+    return {
+        "user": ident["user"],
+        "tier": ident["kind"],
+        "limits": t,
+        "remaining_today": None if ident["kind"] == "admin"
+        else limits.peek(f"inf:day:{ident['key']}", tier["per_day"], 86400),
+        "turnstile_site_key": limits.turnstile_site_key() or None,
+        "email_enabled": smtp_configured(),
+    }
+
+
+@app.post("/api/auth/register", tags=["Account"], summary="Create an account")
+async def register(body: CredentialsIn, request: Request, response: Response):
+    ip = auth.client_ip(request)
+    _honeypot(body.website)
+    limits.check(f"register:{ip}", 5, 3600)
+    limits.verify_turnstile(body.turnstile_token, ip)
+    email = auth.validate_credentials(body.email, body.password)
+    user = auth.create_user(email, body.password)
+    _set_session_cookie(response, auth.create_session(user["id"]))
+    return {"user": user}
+
+
+@app.post("/api/auth/login", tags=["Account"], summary="Sign in (sets session cookie)")
+async def login(body: CredentialsIn, request: Request, response: Response):
+    _honeypot(body.website)
+    limits.check(f"login:{auth.client_ip(request)}", 10, 900)
+    limits.check(f"login-email:{body.email.strip().lower()}", 10, 900)
+    user = auth.authenticate(body.email, body.password)
+    _set_session_cookie(response, auth.create_session(user["id"]))
+    return {"user": user}
+
+
+@app.post("/api/auth/logout", tags=["Account"], summary="Sign out")
+async def logout(request: Request, response: Response):
+    token = request.cookies.get(auth.SESSION_COOKIE)
+    if token:
+        auth.delete_session(token)
+    response.delete_cookie(auth.SESSION_COOKIE, path="/")
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/forgot", tags=["Account"], summary="Email a password-reset link")
+async def forgot(body: ForgotIn, request: Request):
+    ip = auth.client_ip(request)
+    _honeypot(body.website)
+    email = body.email.strip().lower()
+    limits.check(f"forgot:{ip}", 3, 3600)
+    limits.check(f"forgot-email:{email}", 3, 3600)
+    limits.verify_turnstile(body.turnstile_token, ip)
+    user = auth.get_user_by_email(email)
+    if user:
+        link = f"{_public_base(request)}/reset?token={auth.create_reset(user['id'])}"
+        send_password_reset(user["email"], link)
+    # same answer either way: no account enumeration
+    return {"status": "ok", "message": "If that email has an account, a reset link is on its way."}
+
+
+@app.post("/api/auth/reset", tags=["Account"], summary="Set a new password using a reset token")
+async def reset_password(body: ResetIn, request: Request):
+    limits.check(f"reset:{auth.client_ip(request)}", 10, 3600)
+    if not 8 <= len(body.password) <= 128:
+        raise HTTPException(status_code=400, detail="Password must be 8-128 characters.")
+    auth.consume_reset(body.token, body.password)
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/password", tags=["Account"], summary="Change password (signed in)")
+async def change_password(body: ChangePasswordIn, request: Request, response: Response,
+                          user=Depends(auth.require_user)):
+    limits.check(f"chpw:{user['id']}", 5, 3600)
+    auth.authenticate(user["email"], body.current_password)
+    if not 8 <= len(body.new_password) <= 128:
+        raise HTTPException(status_code=400, detail="Password must be 8-128 characters.")
+    auth.set_password(user["id"], body.new_password)  # also kills other sessions
+    _set_session_cookie(response, auth.create_session(user["id"]))
+    return {"status": "ok"}
+
+
+# ── API tokens ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/tokens", tags=["Tokens"], summary="List your active API tokens")
+async def tokens_list(user=Depends(auth.require_user)):
+    return {"tokens": auth.list_tokens(user["id"]), "max_active": auth.MAX_ACTIVE_TOKENS}
+
+
+@app.post("/api/tokens", tags=["Tokens"], summary="Create an API token (shown once, 7-day expiry)")
+async def tokens_create(body: TokenIn, user=Depends(auth.require_user)):
+    return auth.create_token(user["id"], body.name)
+
+
+@app.delete("/api/tokens/{token_id}", tags=["Tokens"], summary="Revoke an API token")
+async def tokens_revoke(token_id: int, user=Depends(auth.require_user)):
+    auth.revoke_token(user["id"], token_id)
+    return {"status": "ok"}
+
+
+# ── Admin ──────────────────────────────────────────────────────────────────────
+
+@app.get("/api/classifications", tags=["Admin"], summary="Paginated classification history")
 async def api_list_classifications(
-    limit: int = Query(default=20, ge=1, le=100, description="Records per page (1-100)."),
-    offset: int = Query(default=0, ge=0, description="Zero-based row offset for pagination."),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    _admin=Depends(auth.require_admin),
 ):
-    rows = list_classifications(limit=limit, offset=offset)
-    total = count_classifications()
-    return {"total": total, "limit": limit, "offset": offset, "items": rows}
+    return {"total": count_classifications(), "limit": limit, "offset": offset,
+            "items": list_classifications(limit=limit, offset=offset)}
 
 
-@app.get(
-    "/api/classifications/{classification_id}",
-    tags=["History"],
-    summary="Fetch a single classification record",
-    response_model=ClassificationRecord,
-    responses={
-        200: {"description": "Full classification record including the raw model response JSON."},
-        404: {"description": "No record with that ID."},
-    },
-)
-async def api_get_classification(classification_id: int):
+@app.get("/api/classifications/{classification_id}", tags=["Admin"], summary="One classification record")
+async def api_get_classification(classification_id: int, _admin=Depends(auth.require_admin)):
     row = get_classification(classification_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Classification {classification_id} not found")
     return row
 
 
-# ── Feedback route ─────────────────────────────────────────────────────────────
-
-@app.post(
-    "/api/feedback",
-    tags=["Feedback"],
-    summary="Submit thumbs-up / thumbs-down feedback on a classification",
-    response_model=FeedbackResponse,
-    responses={
-        200: {"description": "Feedback persisted; returns new feedback_id."},
-        400: {"description": "Invalid thumbs value or unknown classification_id."},
-    },
-)
-async def api_feedback(body: FeedbackIn):
-    if body.thumbs not in ("up", "down"):
-        raise HTTPException(status_code=400, detail="thumbs must be 'up' or 'down'")
-    try:
-        fid = insert_feedback(
-            classification_id=body.classification_id,
-            thumbs=body.thumbs,
-            comment=body.comment,
-            email=body.email,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"feedback_id": fid, "status": "ok"}
-
-
-# ── Stats route ────────────────────────────────────────────────────────────────
-
-@app.get(
-    "/api/stats",
-    tags=["Stats"],
-    summary="Aggregated classification and feedback stats",
-    responses={200: {"description": "Total classifications, feedback thumbs counts, per-model breakdown, daily histogram."}},
-)
-async def api_stats():
+@app.get("/api/stats", tags=["Admin"], summary="Aggregated usage stats")
+async def api_stats(_admin=Depends(auth.require_admin)):
     return get_stats()
 
 
-# ── Monitoring route ───────────────────────────────────────────────────────────
-
-@app.get(
-    "/api/monitoring",
-    tags=["Monitoring"],
-    summary="Current process stats and 24 h CPU/memory history",
-    responses={
-        200: {
-            "description": (
-                "`current` — live CPU %, RSS MB, uptime seconds, active requests. "
-                "`history_24h` — 60-second snapshots from the last 24 hours. "
-                "`visitor_stats` — unique IPs and top paths."
-            )
-        }
-    },
-)
-async def api_monitoring():
+@app.get("/api/monitoring", tags=["Admin"], summary="Process stats + 24h history")
+async def api_monitoring(_admin=Depends(auth.require_admin)):
     proc = psutil.Process()
-    uptime_seconds = time.time() - _server_start_time
+    limit_bytes = None
+    try:  # cgroup v2 memory limit (container cap)
+        raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        limit_bytes = int(raw) if raw.isdigit() else None
+    except Exception:
+        pass
     return {
         "current": {
             "cpu_pct": psutil.cpu_percent(interval=None),
             "mem_mb": round(proc.memory_info().rss / (1024 * 1024), 1),
-            "uptime_seconds": round(uptime_seconds),
+            "mem_limit_mb": round(limit_bytes / (1024 * 1024)) if limit_bytes else None,
+            "uptime_seconds": round(time.time() - _server_start_time),
             "active_requests": _active_requests,
+            "loaded_models": list(_models),
         },
         "history_24h": get_monitoring_history(hours=24),
         "visitor_stats": get_visitor_stats(),
     }
 
 
-# ── Export routes ──────────────────────────────────────────────────────────────
-
-@app.get(
-    "/api/export/csv",
-    tags=["Export"],
-    summary="Download all classifications as UTF-8 CSV (zip)",
-    responses={
-        200: {
-            "description": "ZIP archive containing `classifications.csv` (UTF-8 BOM for Excel compatibility).",
-            "content": {"application/zip": {}},
-        }
-    },
-)
-async def api_export_csv():
+@app.get("/api/export/csv", tags=["Admin"], summary="All classifications as CSV (zip)")
+async def api_export_csv(_admin=Depends(auth.require_admin)):
     rows = export_classifications_csv_rows()
-
     buf = io.StringIO()
     if rows:
         writer = csv.DictWriter(buf, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
-    # UTF-8 BOM so Excel reads Arabic correctly
-    csv_content = ("\ufeff" + buf.getvalue()).encode("utf-8")
-
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("classifications.csv", csv_content)
+        zf.writestr("classifications.csv", ("﻿" + buf.getvalue()).encode("utf-8"))
     zip_buf.seek(0)
-
-    return StreamingResponse(
-        zip_buf,
-        media_type="application/zip",
-        headers={"Content-Disposition": "attachment; filename=itsm_classifications.zip"},
-    )
+    return StreamingResponse(zip_buf, media_type="application/zip",
+                             headers={"Content-Disposition": "attachment; filename=itsm_classifications.zip"})
 
 
-@app.get(
-    "/api/export/sql",
-    tags=["Export"],
-    summary="Download full SQLite database as a plain-text SQL dump",
-    responses={
-        200: {
-            "description": "Plain-text SQL dump of all four tables (classifications, feedback, monitoring_log, visitors).",
-            "content": {"text/plain": {}},
-        }
-    },
-)
-async def api_export_sql():
+@app.get("/api/export/sql", tags=["Admin"], summary="Full SQLite dump (contains user hashes; keep private)")
+async def api_export_sql(_admin=Depends(auth.require_admin)):
     dump = export_sql_dump()
-
-    def _iter():
-        yield dump.encode("utf-8")
-
-    return StreamingResponse(
-        _iter(),
-        media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": "attachment; filename=itsm_backup.sql"},
-    )
+    return StreamingResponse(iter([dump.encode("utf-8")]), media_type="text/plain; charset=utf-8",
+                             headers={"Content-Disposition": "attachment; filename=itsm_backup.sql"})
 
 
-# ── Research benchmark routes ──────────────────────────────────────────────────
-
-@app.get(
-    "/api/research/status",
-    tags=["Research"],
-    summary="Get offline benchmark execution status",
-    response_model=ResearchStatusResponse,
-    responses={
-        200: {
-            "description": (
-                "`status` is one of `idle | running | success | error`. "
-                "`log_tail` contains the last 120 lines of stdout/stderr from the benchmark script."
-            )
-        }
-    },
-)
-async def api_research_status():
+@app.get("/api/research/status", tags=["Admin"], summary="Benchmark status")
+async def api_research_status(_admin=Depends(auth.require_admin)):
     with _research_lock:
         return dict(_research_state)
 
 
-@app.post(
-    "/api/research/run",
-    tags=["Research"],
-    summary="Trigger the offline model-comparison benchmark",
-    response_model=ResearchRunResponse,
-    responses={
-        200: {
-            "description": (
-                "`accepted: true` — benchmark started in a background thread. "
-                "`accepted: false` — a benchmark is already running."
-            )
-        },
-        400: {"description": "Invalid request body (e.g. non-positive limit)."},
-    },
-)
-async def api_research_run(body: ResearchRunIn):
+@app.post("/api/research/run", tags=["Admin"], summary="Run offline model comparison (needs free RAM)")
+async def api_research_run(body: ResearchRunIn, _admin=Depends(auth.require_admin)):
     if body.limit is not None and body.limit <= 0:
         raise HTTPException(status_code=400, detail="limit must be positive when provided")
-
     started = _start_research_benchmark(
-        limit=body.limit,
-        split_name=body.split_name,
-        model_a_id_override=body.model_a_id,
-        model_b_id_override=body.model_b_id,
-        model_a_path_override=body.model_a_path,
-        model_b_path_override=body.model_b_path,
-        dataset_csv_override=body.dataset_csv,
-        dataset_url_override=body.dataset_url,
+        limit=body.limit, split_name=body.split_name,
+        model_a_id_override=body.model_a_id, model_b_id_override=body.model_b_id,
+        model_a_path_override=body.model_a_path, model_b_path_override=body.model_b_path,
+        dataset_csv_override=body.dataset_csv, dataset_url_override=body.dataset_url,
     )
-    if not started:
-        with _research_lock:
-            return {
-                "accepted": False,
-                "message": "Benchmark is already running.",
-                "status": dict(_research_state),
-            }
     with _research_lock:
-        return {
-            "accepted": True,
-            "message": "Benchmark started.",
-            "status": dict(_research_state),
-        }
+        return {"accepted": started,
+                "message": "Benchmark started." if started else "Benchmark is already running.",
+                "status": dict(_research_state)}
 
 
 # ── Health ─────────────────────────────────────────────────────────────────────
 
-@app.get(
-    "/api/health",
-    tags=["Health"],
-    summary="Server liveness probe",
-    response_model=HealthResponse,
-    responses={
-        200: {
-            "description": (
-                "`status` is `ok` when at least one model profile has been discovered, "
-                "otherwise `models_not_loaded`."
-            )
-        }
-    },
-)
+@app.get("/api/health", tags=["Health"], summary="Liveness probe")
 async def health():
     return {
-        "status": "ok" if _profiles else "models_not_loaded",
+        "status": "ok",
         "profiles_count": len(_profiles),
         "loaded_models_count": len(_models),
         "default_model_id": _default_model_id(),
     }
 
 
-# ── Page routes ────────────────────────────────────────────────────────────────
+# ── Pages ──────────────────────────────────────────────────────────────────────
+
+def _page(name: str) -> FileResponse:
+    return FileResponse(f"static/{name}.html", headers={"Cache-Control": "no-cache"})
+
 
 @app.get("/", include_in_schema=False)
-async def root():
-    return RedirectResponse(url="/models")
+async def home_page():
+    return _page("index")
 
 
 @app.get("/models", include_in_schema=False)
 async def models_page():
-    return FileResponse("static/models.html")
-
-
-@app.get("/dashboard", include_in_schema=False)
-async def dashboard_page():
-    return FileResponse("static/dashboard.html")
-
-
-@app.get("/research", include_in_schema=False)
-async def research_page():
-    return FileResponse("static/research.html")
-
-
-@app.get("/monitoring", include_in_schema=False)
-async def monitoring_page():
-    return FileResponse("static/monitoring.html")
-
-
-@app.get("/admin/export", include_in_schema=False)
-async def export_page():
-    return FileResponse("static/export.html")
+    return _page("models")
 
 
 @app.get("/models/{model_id}", include_in_schema=False)
 async def model_page(model_id: str):
     if model_id not in _profiles:
-        raise HTTPException(status_code=404, detail=f"Unknown model_id: {model_id}")
-    return FileResponse("static/model.html")
+        return RedirectResponse(url="/models")
+    return _page("model")
+
+
+@app.get("/docs", include_in_schema=False)
+async def docs_page():
+    return _page("docs")
+
+
+@app.get("/login", include_in_schema=False)
+@app.get("/register", include_in_schema=False)
+@app.get("/forgot", include_in_schema=False)
+@app.get("/reset", include_in_schema=False)
+async def auth_page():
+    return _page("auth")
+
+
+@app.get("/account", include_in_schema=False)
+async def account_page(request: Request):
+    if not auth.user_from_session(request.cookies.get(auth.SESSION_COOKIE)):
+        return RedirectResponse(url="/login?next=/account")
+    return _page("account")
+
+
+@app.get("/admin", include_in_schema=False)
+async def admin_page(request: Request):
+    user = auth.user_from_session(request.cookies.get(auth.SESSION_COOKIE))
+    if not user:
+        return RedirectResponse(url="/login?next=/admin")
+    if not user["is_admin"]:
+        return RedirectResponse(url="/")
+    return _page("admin")
+
+
+# old URLs → new admin tabs
+for _old, _tab in {"/dashboard": "overview", "/monitoring": "monitoring",
+                   "/admin/export": "export", "/research": "research"}.items():
+    app.add_api_route(_old, (lambda t: (lambda: RedirectResponse(url=f"/admin#{t}")))(_tab),
+                      include_in_schema=False)

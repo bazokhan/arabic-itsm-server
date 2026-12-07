@@ -9,14 +9,14 @@
 
 ## Overview
 
-This repository is the serving layer for Arabic ITSM ticket classification.  
-It now supports:
+This repository is the serving layer for Arabic ITSM ticket classification:
 
-- model catalog page (`/models`)
-- dedicated web page per model profile (`/models/{model_id}`)
-- comparative evaluation page (`/research`)
-- inference by selected model (`/api/classify?model_id=...`)
-- inference across all loaded profiles (`/api/classify/all`)
+- public playground (`/`) and model pages (`/models`, `/models/{model_id}`)
+- public JSON API (`POST /api/classify`) with human docs at `/docs` and OpenAPI at `/swagger`
+- accounts (register / sign in / password reset by email) and personal API tokens (7-day expiry)
+- per-IP and per-token rate limits, honeypot fields, optional Cloudflare Turnstile
+- models load on first request, at most `MAX_LOADED_MODELS` stay in memory, idle ones unload after `IDLE_UNLOAD_MINUTES`
+- admin console (`/admin`): history, stats, model status/unload, monitoring, export, research benchmark
 - dynamic task support per checkpoint (`l1`, `l2`, `l3`, etc. based on `heads.pt`)
 
 Companion repositories:
@@ -50,23 +50,21 @@ For academic traceability and reproducibility:
 ```text
 arabic-itsm-server/
 ├── app/
-│   ├── main.py                    # multi-model API + routes
-│   └── classifier.py              # checkpoint inference utilities
-├── scripts/
-│   └── run_model_comparison.py    # offline benchmark + report artifact generator
+│   ├── main.py          # routes, model lifecycle (lazy load, LRU, idle unload)
+│   ├── auth.py          # users, sessions, password resets, API tokens (stdlib crypto)
+│   ├── limits.py        # in-process rate limiter + optional Turnstile check
+│   ├── mailer.py        # SMTP (Zoho) password-reset mail
+│   ├── database.py      # SQLite schema + queries
+│   └── classifier.py    # checkpoint inference
 ├── static/
-│   ├── models.html                # model catalog
-│   ├── model.html                 # single-model demo page
-│   ├── research.html              # article-style model comparison page
-│   ├── reports/                   # generated JSON/CSV/MD artifacts
-│   └── index.html                 # legacy single-page demo
-├── docs/
-│   └── academic_inference_notes.md
-├── models/
-│   └── ... checkpoints (each with heads.pt)
-├── .env.example
-├── requirements.txt
-└── README.md
+│   ├── css/app.css, js/app.js     # shared design system, shell, i18n (AR/EN), playground
+│   ├── index.html, models.html, model.html, docs.html
+│   ├── auth.html, account.html, admin.html
+│   └── reports/         # generated research artefacts
+├── scripts/             # entrypoint.sh, run_model_comparison.py
+├── tests/               # pytest smoke checks (no torch needed)
+├── docker-compose.yaml  # Coolify deployment (volume + resource limits)
+└── Dockerfile
 ```
 
 ---
@@ -105,69 +103,30 @@ uvicorn app.main:app --reload
 
 Open:
 
-- Model catalog: `http://127.0.0.1:8000/models`
-- Research comparison page: `http://127.0.0.1:8000/research`
-- API docs: `http://127.0.0.1:8000/docs`
+- Playground: `http://127.0.0.1:8000/`
+- API docs: `http://127.0.0.1:8000/docs` (OpenAPI explorer at `/swagger`)
+- Admin: `http://127.0.0.1:8000/admin` (sign in as `ADMIN_EMAIL`; set `COOKIE_SECURE=0` for plain-http local runs)
+
+Run the checks: `pytest -q tests`
 
 ---
 
 ## API Guide
 
-### `GET /api/models`
+Full guide with curl / Python / JavaScript examples: `/docs`.
 
-Returns discovered model profiles:
+| Endpoint | Access |
+|---|---|
+| `POST /api/classify?model_id=<id>` | public (rate limited) |
+| `GET /api/models`, `GET /api/models/{id}/status` | public |
+| `POST /api/feedback` | public (rate limited) |
+| `/api/auth/*`, `/api/config` | public |
+| `GET/POST/DELETE /api/tokens` | signed in |
+| `/api/classifications`, `/api/stats`, `/api/monitoring`, `/api/export/*`, `/api/research/*`, `POST /api/models/{id}/unload`, `POST /api/classify/all` | admin |
 
-- `id`, `name`, `path`, `description`
-- `loaded`, `status`, `progress` for warm/cold/loading UI
-- loaded `tasks` (after first inference)
-
-### `POST /api/models/{model_id}/preload`
-
-Starts background loading for one model.
-
-### `GET /api/models/{model_id}/status`
-
-Returns live loading status/progress for one model.
-
-### `POST /api/classify?model_id=<id>`
-
-Request:
-
-```json
-{
-  "title_ar": "الـ VPN مش شغال",
-  "description_ar": "الاتصال بيفصل كل دقيقة"
-}
-```
-
-Response:
-
-- `model_id`
-- `tasks` (available in selected checkpoint)
-- `latency_ms`
-- per-task prediction payload:
-  - `label`
-  - `confidence`
-  - `top3`
-
-### `POST /api/classify/all`
-
-Runs one ticket against all discovered profiles and returns a result entry per model.
-
-### `GET /api/health`
-
-Returns profile/load status and default model id.
-
----
-
-## Web Demo Flow
-
-1. Go to `/models`
-2. Select a model profile for dedicated demo at `/models/{model_id}`
-3. Open `/research` for article-style benchmark results and charts
-4. Compare outputs and metrics for academic demos and model selection
-
-This supports your requirement to demo current models (and future models) as separate pages.
+Auth: `Authorization: Bearer itsm_...` (token from `/account`) or the browser session cookie.
+A cold model answers `503` with `Retry-After: 5` while it loads; retry the same request.
+There is no manual preload: models load when a request needs them.
 
 ---
 
@@ -183,9 +142,8 @@ python scripts/run_model_comparison.py
 
 Or from the web UI:
 
-- open `http://127.0.0.1:8000/research`
-- click **Run Benchmark**
-- monitor progress and logs directly on the page
+- open `/admin#research` (admin only)
+- click **Run benchmark** and watch the log tail
 
 ### Deployment-safe configuration
 
@@ -221,8 +179,7 @@ Generated artifacts (under `static/reports/`):
 
 Then open:
 
-- `http://127.0.0.1:8000/research`
-- `http://127.0.0.1:8000/admin/export` (download DB backups + comparison artifacts)
+- `/admin#export` (download DB backups + comparison artifacts)
 
 ---
 

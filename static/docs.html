@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>API docs — Arabic ITSM Classifier</title>
+  <meta name="description" content="Classify Arabic IT support tickets over HTTP. Endpoints, rate limits, API tokens and examples in curl, Python and JavaScript.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");</script>
+  <script defer src="https://analytics.trugraph.io/script.js" data-website-id="0f2a4400-e08e-4658-9599-a77fe43e9e1f"></script>
+</head>
+<body>
+  <main class="wrap page">
+    <div class="page-head">
+      <h1 data-only="en">API docs</h1>
+      <h1 data-only="ar">توثيق الـ API</h1>
+      <p data-only="en">One endpoint does the work: send an Arabic ticket, get back its category, sub-category and issue type with confidence scores. No key is needed to try it.</p>
+      <p data-only="ar">نقطة نهاية واحدة تؤدي المهمة: أرسل تذكرة عربية واحصل على فئتها وفئتها الفرعية ونوع المشكلة مع درجات الثقة. لا تحتاج مفتاحًا للتجربة.</p>
+    </div>
+
+    <div class="docs">
+      <nav class="toc" aria-label="Contents">
+        <a href="#quickstart"><span data-only="en">Quick start</span><span data-only="ar">البداية السريعة</span></a>
+        <a href="#auth"><span data-only="en">Authentication</span><span data-only="ar">المصادقة</span></a>
+        <a href="#limits"><span data-only="en">Rate limits</span><span data-only="ar">حدود الطلبات</span></a>
+        <a href="#classify"><span data-only="en">Classify a ticket</span><span data-only="ar">تصنيف تذكرة</span></a>
+        <a href="#cold"><span data-only="en">Cold models</span><span data-only="ar">النماذج النائمة</span></a>
+        <a href="#models"><span data-only="en">List models</span><span data-only="ar">قائمة النماذج</span></a>
+        <a href="#feedback"><span data-only="en">Feedback</span><span data-only="ar">التقييم</span></a>
+        <a href="#errors"><span data-only="en">Errors</span><span data-only="ar">الأخطاء</span></a>
+        <a href="#labels"><span data-only="en">Label set</span><span data-only="ar">الفئات</span></a>
+        <a href="/swagger">OpenAPI / Swagger</a>
+      </nav>
+
+      <div class="prose">
+        <section id="quickstart">
+          <h2 data-only="en">Quick start</h2>
+          <h2 data-only="ar">البداية السريعة</h2>
+          <p data-only="en">Base URL is this site. Pick a language:</p>
+          <p data-only="ar">عنوان الأساس هو هذا الموقع. اختر لغة البرمجة:</p>
+          <div class="tabs" role="tablist" id="langTabs">
+            <button role="tab" aria-selected="true" data-tab="curl">curl</button>
+            <button role="tab" aria-selected="false" data-tab="py">Python</button>
+            <button role="tab" aria-selected="false" data-tab="js">JavaScript</button>
+          </div>
+          <pre data-tab-panel="curl"><code>curl -X POST "<span class="base"></span>/api/classify" \
+  -H "Content-Type: application/json" \
+  -d '{"title_ar": "الـ VPN مش شغال", "description_ar": "مش قادر أدخل على الشبكة الداخلية من البيت"}'</code></pre>
+          <pre data-tab-panel="py" hidden><code>import time, requests
+
+URL = "<span class="base"></span>/api/classify"
+HEADERS = {}  # or {"Authorization": "Bearer itsm_..."}
+
+def classify(title, description=""):
+    while True:
+        r = requests.post(URL, json={"title_ar": title, "description_ar": description},
+                          headers=HEADERS, timeout=30)
+        if r.status_code == 503:          # model waking up
+            time.sleep(int(r.headers.get("Retry-After", 5)))
+            continue
+        r.raise_for_status()
+        return r.json()
+
+print(classify("نسيت باسورد الإيميل")["l3"])</code></pre>
+          <pre data-tab-panel="js" hidden><code>async function classify(title, description = "") {
+  for (;;) {
+    const r = await fetch("<span class="base"></span>/api/classify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" /*, Authorization: "Bearer itsm_..." */ },
+      body: JSON.stringify({ title_ar: title, description_ar: description }),
+    });
+    if (r.status === 503) { await new Promise(s => setTimeout(s, (+r.headers.get("Retry-After") || 5) * 1000)); continue; }
+    if (!r.ok) throw new Error((await r.json()).detail);
+    return r.json();
+  }
+}
+classify("الطابعة واقفة").then(r => console.log(r.l3));</code></pre>
+        </section>
+
+        <section id="auth">
+          <h2 data-only="en">Authentication</h2>
+          <h2 data-only="ar">المصادقة</h2>
+          <p data-only="en">Anonymous calls work with no header, under the strict limits below. For more, <a href="/register">create a free account</a>, then make a token on your <a href="/account">account page</a> and send it with every request:</p>
+          <p data-only="ar">الطلبات بدون ترويسة مسموحة ضمن الحدود الصارمة أدناه. للمزيد، <a href="/register">أنشئ حسابًا مجانيًا</a>، ثم أنشئ مفتاحًا من <a href="/account">صفحة حسابك</a> وأرسله مع كل طلب:</p>
+          <pre><code>Authorization: Bearer itsm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</code></pre>
+          <ul data-only="en">
+            <li>A token is shown once, when you create it. Store it like a password.</li>
+            <li>Tokens expire 7 days after creation. Make a new one when it runs out.</li>
+            <li>You can hold up to 3 active tokens and revoke any of them at any time.</li>
+            <li>A revoked, expired or mistyped token returns <code>401</code>; it never silently falls back to anonymous.</li>
+          </ul>
+          <ul data-only="ar">
+            <li>يظهر المفتاح مرة واحدة عند إنشائه. احفظه كما تحفظ كلمة المرور.</li>
+            <li>تنتهي صلاحية المفتاح بعد 7 أيام من إنشائه. أنشئ مفتاحًا جديدًا عند انتهائه.</li>
+            <li>يمكنك امتلاك 3 مفاتيح نشطة وإلغاء أي منها في أي وقت.</li>
+            <li>المفتاح الملغى أو المنتهي أو الخاطئ يعيد <code>401</code>، ولا يتحول تلقائيًا إلى طلب مجهول.</li>
+          </ul>
+        </section>
+
+        <section id="limits">
+          <h2 data-only="en">Rate limits</h2>
+          <h2 data-only="ar">حدود الطلبات</h2>
+          <table class="table" id="limitsTable">
+            <thead><tr><th><span data-only="en">Caller</span><span data-only="ar">المُرسِل</span></th><th><span data-only="en">Per minute</span><span data-only="ar">في الدقيقة</span></th><th><span data-only="en">Per day</span><span data-only="ar">في اليوم</span></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p data-only="en" style="margin-block-start:1rem">Anonymous traffic also shares one daily pool across all IPs, and waking a sleeping model counts against a separate hourly allowance. Every successful response carries <code>X-RateLimit-Remaining</code> (requests left today). Going over returns <code>429</code> with a <code>Retry-After</code> header in seconds.</p>
+          <p data-only="ar" style="margin-block-start:1rem">الطلبات المجهولة تتشارك أيضًا رصيدًا يوميًا واحدًا لكل العناوين، وإيقاظ نموذج نائم يُحسب من رصيد منفصل بالساعة. كل استجابة ناجحة تحمل <code>X-RateLimit-Remaining</code> (الطلبات المتبقية اليوم). تجاوز الحد يعيد <code>429</code> مع ترويسة <code>Retry-After</code> بالثواني.</p>
+        </section>
+
+        <section id="classify">
+          <h2 data-only="en">Classify a ticket</h2>
+          <h2 data-only="ar">تصنيف تذكرة</h2>
+          <div class="endpoint"><span class="method">POST</span><code>/api/classify?model_id=&lt;id&gt;</code></div>
+          <p data-only="en"><code>model_id</code> is optional; leave it out to use the default model. Body:</p>
+          <p data-only="ar"><code>model_id</code> اختياري؛ اتركه لاستخدام النموذج الافتراضي. جسم الطلب:</p>
+          <table class="table">
+            <thead><tr><th>Field</th><th>Type</th><th><span data-only="en">Notes</span><span data-only="ar">ملاحظات</span></th></tr></thead>
+            <tbody>
+              <tr><td data-th="Field"><code>title_ar</code></td><td data-th="Type">string</td><td data-th="Notes"><span data-only="en">Required, 1–300 characters.</span><span data-only="ar">مطلوب، من 1 إلى 300 حرف.</span></td></tr>
+              <tr><td data-th="Field"><code>description_ar</code></td><td data-th="Type">string</td><td data-th="Notes"><span data-only="en">Optional, up to 2000 characters. Improves accuracy.</span><span data-only="ar">اختياري، حتى 2000 حرف. يحسّن الدقة.</span></td></tr>
+            </tbody>
+          </table>
+          <p data-only="en" style="margin-block-start:1rem">Response (fields present depend on which heads the model has):</p>
+          <p data-only="ar" style="margin-block-start:1rem">الاستجابة (الحقول الموجودة تعتمد على مهام النموذج):</p>
+          <pre><code>{
+  "model_id": "marbert-arabic-itsm-l3-categories",
+  "tasks": ["l3"],
+  "l3": {
+    "label": "Connection Failure",
+    "confidence": 0.9132,
+    "top3": [
+      {"label": "Connection Failure", "prob": 0.9132},
+      {"label": "Split Tunnel", "prob": 0.0411},
+      {"label": "Connectivity", "prob": 0.0207}
+    ]
+  },
+  "latency_ms": 84.2,
+  "api_time_ms": 91.7,
+  "classification_id": 1234
+}</code></pre>
+        </section>
+
+        <section id="cold">
+          <h2 data-only="en">Cold models</h2>
+          <h2 data-only="ar">النماذج النائمة</h2>
+          <p data-only="en">To keep the server small, a model loads into memory only when someone asks for it and unloads after <b class="idle">15</b> minutes without traffic. If you hit a sleeping model, you get <code>503</code> right away with <code>Retry-After: 5</code> and a body like the one below. Wait and send the same request again; those retries don't use up your quota. The very first load on a fresh server also downloads the model, which can take a few minutes.</p>
+          <p data-only="ar">لإبقاء الخادم خفيفًا، يُحمَّل النموذج في الذاكرة فقط عند طلبه، ويُزال بعد <b class="idle">15</b> دقيقة بلا طلبات. إذا طلبت نموذجًا نائمًا تحصل فورًا على <code>503</code> مع <code>Retry-After: 5</code> وجسم مثل المثال أدناه. انتظر وأعد إرسال نفس الطلب؛ هذه المحاولات لا تُحسب من رصيدك. أول تحميل على خادم جديد ينزّل النموذج أيضًا وقد يستغرق بضع دقائق.</p>
+          <pre><code>HTTP/1.1 503 Service Unavailable
+Retry-After: 5
+
+{"detail": {"status": "loading", "progress": 60, "message": "Model is warming up. Retry shortly."}}</code></pre>
+          <div class="endpoint"><span class="method get">GET</span><code>/api/models/{id}/status</code></div>
+          <p data-only="en">Poll this to watch a load without sending tickets.</p>
+          <p data-only="ar">استعلم عنه لمتابعة التحميل دون إرسال تذاكر.</p>
+        </section>
+
+        <section id="models">
+          <h2 data-only="en">List models</h2>
+          <h2 data-only="ar">قائمة النماذج</h2>
+          <div class="endpoint"><span class="method get">GET</span><code>/api/models</code></div>
+          <p data-only="en">Returns every model id, whether it's in memory, and the default. Models on this server right now:</p>
+          <p data-only="ar">يعيد معرّف كل نموذج، وهل هو في الذاكرة، والنموذج الافتراضي. النماذج المتاحة الآن:</p>
+          <ul id="modelIds"></ul>
+        </section>
+
+        <section id="feedback">
+          <h2 data-only="en">Feedback</h2>
+          <h2 data-only="ar">التقييم</h2>
+          <div class="endpoint"><span class="method">POST</span><code>/api/feedback</code></div>
+          <p data-only="en">Tell us whether a route was right. Use the <code>classification_id</code> from the classify response.</p>
+          <p data-only="ar">أخبرنا هل كان المسار صحيحًا. استخدم <code>classification_id</code> من استجابة التصنيف.</p>
+          <pre><code>{"classification_id": 1234, "thumbs": "up", "comment": "optional"}</code></pre>
+        </section>
+
+        <section id="errors">
+          <h2 data-only="en">Errors</h2>
+          <h2 data-only="ar">الأخطاء</h2>
+          <p data-only="en">Errors come back as JSON with a <code>detail</code> field.</p>
+          <p data-only="ar">تعود الأخطاء بصيغة JSON مع حقل <code>detail</code>.</p>
+          <table class="table">
+            <thead><tr><th>Status</th><th><span data-only="en">Meaning</span><span data-only="ar">المعنى</span></th></tr></thead>
+            <tbody>
+              <tr><td data-th="Status"><code>400</code></td><td data-th="Meaning"><span data-only="en">Empty title or bad feedback value.</span><span data-only="ar">عنوان فارغ أو قيمة تقييم غير صالحة.</span></td></tr>
+              <tr><td data-th="Status"><code>401</code></td><td data-th="Meaning"><span data-only="en">Token is wrong, revoked or expired.</span><span data-only="ar">المفتاح خاطئ أو ملغى أو منتهٍ.</span></td></tr>
+              <tr><td data-th="Status"><code>404</code></td><td data-th="Meaning"><span data-only="en">Unknown <code>model_id</code>.</span><span data-only="ar"><code>model_id</code> غير معروف.</span></td></tr>
+              <tr><td data-th="Status"><code>422</code></td><td data-th="Meaning"><span data-only="en">Body failed validation (too long, wrong type).</span><span data-only="ar">الجسم غير صالح (طويل جدًا أو نوع خاطئ).</span></td></tr>
+              <tr><td data-th="Status"><code>429</code></td><td data-th="Meaning"><span data-only="en">Rate limit hit. Wait <code>Retry-After</code> seconds.</span><span data-only="ar">تم بلوغ الحد. انتظر <code>Retry-After</code> ثانية.</span></td></tr>
+              <tr><td data-th="Status"><code>503</code></td><td data-th="Meaning"><span data-only="en">Model waking up, or server busy. Retry after <code>Retry-After</code>.</span><span data-only="ar">النموذج يستيقظ أو الخادم مشغول. أعد المحاولة بعد <code>Retry-After</code>.</span></td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section id="labels">
+          <h2 data-only="en">Label set</h2>
+          <h2 data-only="ar">الفئات</h2>
+          <p data-only="en">Labels are returned in English. L1 has 6 classes, L2 16 and L3 48:</p>
+          <p data-only="ar">تُعاد الفئات بالإنجليزية. للمستوى الأول 6 فئات، والثاني 16، والثالث 48:</p>
+          <p><b>L1</b> Access, Hardware, Network, Security, Service, Software</p>
+          <p><b>L2</b> Account, Business App, Email/Calendar, Incident, Internet/LAN, Laptop/Desktop, MFA/SSO, Malware/Phishing, Office Apps, Peripherals, Permissions, Policy/Compliance, Printer/Scanner, Request, VPN, WiFi</p>
+          <p><b>L3</b> Account Locked, Admin Access, Authentication, Authenticator Issue, Battery, Blocked Site, Boot Issue, Bug, Connection Failure, Connectivity, Crash, Credentials, DNS, Data Access, Degradation, Device Encryption, Docking Station, Driver, Feature Request, Integration, Intermittent, Keyboard/Mouse, Latency, License, MFA Failure, Mailbox Access, Monitor, New Account, New Device, No Internet, Outage, Outlook Issue, Paper Jam, Password Reset, Performance, Permission Denied, Phishing Email, Print Failure, Profile Update, Role Request, SSO Login Issue, Slow Speed, Software Install, Split Tunnel, Suspicious Link, Sync Problem, Virus Alert, Word/Excel</p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <script type="module">
+    import { initShell, api, esc, $ } from "/static/js/app.js";
+    const cfg = await initShell("docs");
+    document.querySelectorAll(".base").forEach((el) => (el.textContent = location.origin));
+    const tabs = $("#langTabs");
+    tabs.onclick = (e) => {
+      const b = e.target.closest("button[data-tab]"); if (!b) return;
+      tabs.querySelectorAll("button").forEach((x) => x.setAttribute("aria-selected", String(x === b)));
+      document.querySelectorAll("[data-tab-panel]").forEach((p) => (p.hidden = p.dataset.tabPanel !== b.dataset.tab));
+    };
+    if (cfg) {
+      const a = cfg.limits.anonymous, u = cfg.limits.user;
+      $("#limitsTable tbody").innerHTML = `
+        <tr><td data-th="Caller"><span data-only="en">Anonymous, per IP</span><span data-only="ar">مجهول، لكل عنوان IP</span></td><td data-th="/min">${a.per_minute}</td><td data-th="/day">${a.per_day}</td></tr>
+        <tr><td data-th="Caller"><span data-only="en">API token or signed-in user</span><span data-only="ar">مفتاح API أو مستخدم مسجّل</span></td><td data-th="/min">${u.per_minute}</td><td data-th="/day">${u.per_day}</td></tr>`;
+    }
+    try {
+      const m = await api("/api/models");
+      document.querySelectorAll(".idle").forEach((el) => (el.textContent = m.idle_unload_minutes));
+      $("#modelIds").innerHTML = m.models.map((x) => `<li><code>${esc(x.id)}</code>${x.id === m.default_model_id ? " (default)" : ""}</li>`).join("");
+    } catch { /* leave static text */ }
+  </script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+# Coolify: use the "Docker Compose" build pack with this file.
+# Sized for a 2 vCPU / 4 GB VPS: leaves ~1.5 GB + 0.5 CPU for Coolify/Traefik/OS.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    expose:
+      - "8000"
+    mem_limit: 2560m
+    memswap_limit: 2560m
+    cpus: 1.5
+    volumes:
+      # Persists downloaded models, HF cache and the SQLite DB across deploys.
+      - itsm_data:/data
+    environment:
+      - SERVICE_FQDN_APP_8000
+      - PORT=8000
+      - DEVICE=cpu
+      - OMP_NUM_THREADS=1
+      - MKL_NUM_THREADS=1
+      - TORCH_NUM_THREADS=${TORCH_NUM_THREADS:-1}
+      - MODEL_DIRS=/data/models
+      - HF_HOME=/data/hf_cache
+      - DB_PATH=/data/db/itsm.db
+      - DEFAULT_MODEL_ID=${DEFAULT_MODEL_ID:-marbert-arabic-itsm-l3-categories}
+      - HF_MODEL_REPOS=${HF_MODEL_REPOS:-albaz2000/marbert-arabic-itsm-l3-categories,albaz2000/arabert-arabic-itsm-l3-categories,albaz2000/byt5-arabic-itsm-l3-categories,albaz2000/egybert-arabic-itsm-l3-categories}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - MAX_LOADED_MODELS=${MAX_LOADED_MODELS:-1}
+      - IDLE_UNLOAD_MINUTES=${IDLE_UNLOAD_MINUTES:-15}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-albaz2000eg@gmail.com}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - COOKIE_SECURE=${COOKIE_SECURE:-1}
+      - SMTP_HOST=${SMTP_HOST:-smtp.zoho.com}
+      - SMTP_PORT=${SMTP_PORT:-465}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_FROM=${SMTP_FROM:-}
+      - SMTP_FROM_NAME=${SMTP_FROM_NAME:-Mo-Baz}
+      - TURNSTILE_SITE_KEY=${TURNSTILE_SITE_KEY:-}
+      - TURNSTILE_SECRET=${TURNSTILE_SECRET:-}
+      - RL_ANON_PER_MIN=${RL_ANON_PER_MIN:-3}
+      - RL_ANON_PER_DAY=${RL_ANON_PER_DAY:-20}
+      - RL_ANON_GLOBAL_PER_DAY=${RL_ANON_GLOBAL_PER_DAY:-500}
+      - RL_USER_PER_MIN=${RL_USER_PER_MIN:-20}
+      - RL_USER_PER_DAY=${RL_USER_PER_DAY:-1000}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  itsm_data:

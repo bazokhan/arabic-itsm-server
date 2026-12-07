@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin — Arabic ITSM Classifier</title>
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");</script>
+</head>
+<body>
+  <main class="wrap page">
+    <h1 data-i18n="ad_h"></h1>
+    <div class="tabs" role="tablist" id="tabs">
+      <button role="tab" data-tab="overview" data-i18n="tab_overview"></button>
+      <button role="tab" data-tab="history" data-i18n="tab_history"></button>
+      <button role="tab" data-tab="models" data-i18n="tab_models"></button>
+      <button role="tab" data-tab="monitoring" data-i18n="tab_monitoring"></button>
+      <button role="tab" data-tab="export" data-i18n="tab_export"></button>
+      <button role="tab" data-tab="research" data-i18n="tab_research"></button>
+    </div>
+    <div id="panel" style="margin-block-start:1.5rem"></div>
+  </main>
+  <script type="module">
+    import { initShell, addStrings, api, t, esc, fmtDate, toast, metaFor, statusBadge, $ } from "/static/js/app.js";
+    addStrings({
+      en: {
+        ad_h: "Admin", tab_overview: "Overview", tab_history: "History", tab_models: "Models", tab_monitoring: "Monitoring", tab_export: "Export", tab_research: "Research",
+        k_total: "Tickets classified", k_fb: "Feedback received", k_up: "Marked correct", k_lat: "Avg inference (ms)",
+        last7: "Last 7 days", by_model: "By model", by_l1: "By L1 category", nothing: "Nothing here yet.",
+        h_when: "When", h_ticket: "Ticket", h_model: "Model", h_result: "Result", h_rerun: "Run again", prev: "Previous", next: "Next", page_of: "{a}–{b} of {n}",
+        mod_note: "Models load on demand and sleep after {m} minutes idle. At most {k} stay in memory; loading another evicts the least recently used one.",
+        unload: "Unload now", unloaded: "Model unloaded.", idle_in: "sleeps in {s}s",
+        cpu: "CPU", mem: "Memory (MB)", mem_cap: "of {c} MB cap", uptime: "Uptime", active: "Active requests", loaded: "In memory",
+        cpu24: "CPU over the last 24 h", ips_today: "Unique IPs today", req_today: "Requests today", ips_all: "Unique IPs, all time",
+        ex_csv: "Download classifications (CSV, zipped)", ex_sql: "Download full SQL backup", ex_note: "The SQL backup includes user emails and password hashes. Keep it private.",
+        ex_reports: "Research artefacts", r_run: "Run benchmark", r_limit: "Ticket limit (empty = full test split)", r_note: "Spawns a separate process that loads two models at once. On a small server, unload models first.",
+        r_status: "Status",
+      },
+      ar: {
+        ad_h: "الإدارة", tab_overview: "نظرة عامة", tab_history: "السجل", tab_models: "النماذج", tab_monitoring: "المراقبة", tab_export: "التصدير", tab_research: "البحث",
+        k_total: "تذاكر مصنفة", k_fb: "تقييمات مستلمة", k_up: "تقييمات صحيحة", k_lat: "متوسط الاستدلال (مللي ثانية)",
+        last7: "آخر 7 أيام", by_model: "حسب النموذج", by_l1: "حسب الفئة الرئيسية", nothing: "لا شيء هنا بعد.",
+        h_when: "الوقت", h_ticket: "التذكرة", h_model: "النموذج", h_result: "النتيجة", h_rerun: "أعد التشغيل", prev: "السابق", next: "التالي", page_of: "{a}–{b} من {n}",
+        mod_note: "تُحمَّل النماذج عند الطلب وتنام بعد {m} دقيقة خمول. يبقى {k} على الأكثر في الذاكرة؛ تحميل غيره يُخرج الأقدم استخدامًا.",
+        unload: "أزل من الذاكرة الآن", unloaded: "تمت إزالة النموذج.", idle_in: "ينام بعد {s} ث",
+        cpu: "المعالج", mem: "الذاكرة (ميجابايت)", mem_cap: "من حد {c} ميجابايت", uptime: "مدة التشغيل", active: "طلبات نشطة", loaded: "في الذاكرة",
+        cpu24: "المعالج خلال آخر 24 ساعة", ips_today: "عناوين فريدة اليوم", req_today: "طلبات اليوم", ips_all: "عناوين فريدة إجمالًا",
+        ex_csv: "نزّل التصنيفات (CSV مضغوط)", ex_sql: "نزّل نسخة SQL كاملة", ex_note: "نسخة SQL تتضمن بريد المستخدمين وتجزئات كلمات المرور. احفظها بشكل خاص.",
+        ex_reports: "مخرجات البحث", r_run: "شغّل المقارنة", r_limit: "حد التذاكر (فارغ = كامل بيانات الاختبار)", r_note: "يشغّل عملية منفصلة تحمّل نموذجين معًا. على خادم صغير، أزل النماذج من الذاكرة أولًا.",
+        r_status: "الحالة",
+      },
+    });
+    const cfg = await initShell("admin");
+    if (cfg?.tier !== "admin") location.replace("/");
+    const panel = $("#panel");
+    let timer = null, histOffset = 0;
+
+    const hbars = (rows, labelKey) => {
+      const max = Math.max(1, ...rows.map((r) => r.count));
+      return rows.length ? `<div class="hbars">${rows.map((r) => `<div class="bar"><span>${esc(r[labelKey])}</span><span>${r.count}</span>
+        <div class="track"><div class="fill" style="width:${(r.count / max) * 100}%"></div></div></div>`).join("")}</div>` : `<p class="muted">${esc(t("nothing"))}</p>`;
+    };
+    const dur = (s) => { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return `${h}h ${m}m`; };
+
+    const views = {
+      async overview() {
+        const s = await api("/api/stats");
+        panel.innerHTML = `
+          <div class="kpis">
+            <div class="kpi"><b>${s.total_classifications}</b><span>${esc(t("k_total"))}</span></div>
+            <div class="kpi"><b>${s.total_feedback}</b><span>${esc(t("k_fb"))}</span></div>
+            <div class="kpi"><b>${s.thumbs_up_pct ?? "—"}${s.thumbs_up_pct != null ? "%" : ""}</b><span>${esc(t("k_up"))}</span></div>
+            <div class="kpi"><b>${s.avg_inference_ms}</b><span>${esc(t("k_lat"))}</span></div>
+          </div>
+          <div class="alts">
+            <section class="panel"><h3>${esc(t("last7"))}</h3>${hbars(s.per_day_last_7, "date")}</section>
+            <section class="panel"><h3>${esc(t("by_model"))}</h3>${hbars(s.by_model.map((r) => ({ ...r, model_id: metaFor(r.model_id).title })), "model_id")}</section>
+            <section class="panel"><h3>${esc(t("by_l1"))}</h3>${hbars(s.by_l1_label, "label")}</section>
+          </div>`;
+      },
+      async history() {
+        const lim = 20, d = await api(`/api/classifications?limit=${lim}&offset=${histOffset}`);
+        const res = (r) => { const m = r.model_response || {}; return ["l1", "l2", "l3"].filter((k) => m[k]).map((k) => `${m[k].label} (${Math.round(m[k].confidence * 100)}%)`).join(" / "); };
+        panel.innerHTML = d.items.length ? `
+          <table class="table"><thead><tr><th>${esc(t("h_when"))}</th><th>${esc(t("h_ticket"))}</th><th>${esc(t("h_model"))}</th><th>${esc(t("h_result"))}</th><th></th></tr></thead>
+          <tbody>${d.items.map((r) => `<tr>
+            <td data-th="${esc(t("h_when"))}">${esc(fmtDate(r.created_at))}</td>
+            <td data-th="${esc(t("h_ticket"))}" dir="rtl" lang="ar">${esc(r.ticket_title)}</td>
+            <td data-th="${esc(t("h_model"))}">${esc(metaFor(r.model_id).title)}</td>
+            <td data-th="${esc(t("h_result"))}">${esc(res(r))}</td>
+            <td><a class="btn btn-sm" href="/models/${encodeURIComponent(r.model_id)}?prefill_title=${encodeURIComponent(r.ticket_title)}&prefill_desc=${encodeURIComponent(r.ticket_text || "")}">${esc(t("h_rerun"))}</a></td></tr>`).join("")}</tbody></table>
+          <div class="row" style="margin-block-start:1rem">
+            <button class="btn btn-sm" id="prev" ${histOffset === 0 ? "disabled" : ""}>${esc(t("prev"))}</button>
+            <span class="small muted">${esc(t("page_of", { a: histOffset + 1, b: Math.min(histOffset + lim, d.total), n: d.total }))}</span>
+            <button class="btn btn-sm" id="next" ${histOffset + lim >= d.total ? "disabled" : ""}>${esc(t("next"))}</button>
+          </div>` : `<p class="muted">${esc(t("nothing"))}</p>`;
+        if ($("#prev")) { $("#prev").onclick = () => { histOffset = Math.max(0, histOffset - lim); views.history(); }; $("#next").onclick = () => { histOffset += lim; views.history(); }; }
+      },
+      async models() {
+        const d = await api("/api/models");
+        panel.innerHTML = `<p class="muted">${esc(t("mod_note", { m: d.idle_unload_minutes, k: d.max_loaded_models }))}</p>
+          <table class="table"><tbody>${d.models.map((m) => `<tr>
+            <td data-th="${esc(t("h_model"))}"><b>${esc(metaFor(m.id).title)}</b>${metaFor(m.id).title !== m.id ? `<br><code class="small">${esc(m.id)}</code>` : ""}</td>
+            <td data-th="Status">${statusBadge(m.status)} ${m.idle_unload_in_sec != null ? `<span class="small muted">${esc(t("idle_in", { s: m.idle_unload_in_sec }))}</span>` : ""}</td>
+            <td>${m.loaded ? `<button class="btn btn-sm btn-danger" data-unload="${esc(m.id)}">${esc(t("unload"))}</button>` : ""}</td></tr>`).join("")}</tbody></table>`;
+        panel.onclick = async (e) => {
+          const b = e.target.closest("[data-unload]"); if (!b) return;
+          await api(`/api/models/${encodeURIComponent(b.dataset.unload)}/unload`, { method: "POST" });
+          toast(t("unloaded")); views.models();
+        };
+      },
+      async monitoring() {
+        const d = await api("/api/monitoring"), c = d.current, v = d.visitor_stats;
+        const pts = d.history_24h.slice(-144);
+        panel.innerHTML = `
+          <div class="kpis">
+            <div class="kpi"><b>${c.cpu_pct}%</b><span>${esc(t("cpu"))}</span></div>
+            <div class="kpi"><b>${c.mem_mb}</b><span>${esc(t("mem"))}${c.mem_limit_mb ? ` · ${esc(t("mem_cap", { c: c.mem_limit_mb }))}` : ""}</span></div>
+            <div class="kpi"><b>${dur(c.uptime_seconds)}</b><span>${esc(t("uptime"))}</span></div>
+            <div class="kpi"><b>${c.active_requests}</b><span>${esc(t("active"))}</span></div>
+            <div class="kpi"><b>${c.loaded_models.length}</b><span>${esc(t("loaded"))}</span></div>
+          </div>
+          <section class="panel" style="margin-block-end:1.5rem"><h3>${esc(t("cpu24"))}</h3>
+            <div class="spark">${pts.map((p) => `<div title="${esc(p.timestamp)} · ${p.cpu_pct}%" style="height:${Math.max(2, p.cpu_pct)}%"></div>`).join("") || `<p class="muted">${esc(t("nothing"))}</p>`}</div></section>
+          <div class="kpis">
+            <div class="kpi"><b>${v.unique_ips_today}</b><span>${esc(t("ips_today"))}</span></div>
+            <div class="kpi"><b>${v.total_requests_today}</b><span>${esc(t("req_today"))}</span></div>
+            <div class="kpi"><b>${v.unique_ips_total}</b><span>${esc(t("ips_all"))}</span></div>
+          </div>`;
+      },
+      async export() {
+        panel.innerHTML = `<div class="stack">
+          <div class="row"><a class="btn btn-primary" href="/api/export/csv">${esc(t("ex_csv"))}</a><a class="btn" href="/api/export/sql">${esc(t("ex_sql"))}</a></div>
+          <div class="notice notice-warn">${esc(t("ex_note"))}</div>
+          <h3>${esc(t("ex_reports"))}</h3>
+          <ul><li><a href="/static/reports/model_comparison_report.json">model_comparison_report.json</a></li>
+          <li><a href="/static/reports/model_comparison_raw_predictions.csv">model_comparison_raw_predictions.csv</a></li>
+          <li><a href="/static/reports/model_comparison_article.md">model_comparison_article.md</a></li></ul></div>`;
+      },
+      async research() {
+        const s = await api("/api/research/status");
+        panel.innerHTML = `<div class="stack">
+          <div class="notice notice-warn">${esc(t("r_note"))}</div>
+          <form class="row" id="rf"><label class="sr-only" for="rl">${esc(t("r_limit"))}</label>
+            <input type="number" id="rl" min="1" placeholder="${esc(t("r_limit"))}" style="max-width:320px">
+            <button class="btn btn-primary" ${s.status === "running" ? "disabled" : ""}>${esc(t("r_run"))}</button></form>
+          <p>${esc(t("r_status"))}: ${statusBadge(s.status === "running" ? "loading" : s.status === "error" ? "error" : s.status === "success" ? "ready" : "idle")} ${esc(s.message)}</p>
+          <pre class="log">${esc((s.log_tail || []).join("\n")) || "—"}</pre></div>`;
+        $("#rf").onsubmit = async (e) => {
+          e.preventDefault();
+          const lim = parseInt($("#rl").value, 10);
+          await api("/api/research/run", { method: "POST", body: lim > 0 ? { limit: lim } : {} });
+          views.research();
+        };
+      },
+    };
+
+    async function show() {
+      const tab = (location.hash.slice(1) in views) ? location.hash.slice(1) : "overview";
+      $("#tabs").querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
+      clearInterval(timer);
+      try { await views[tab](); } catch (e) { panel.innerHTML = `<div class="notice notice-error">${esc(e.message)}</div>`; }
+      if (["models", "monitoring", "research"].includes(tab)) timer = setInterval(() => views[tab]().catch(() => {}), 10000);
+    }
+    $("#tabs").onclick = (e) => { const b = e.target.closest("button[data-tab]"); if (b) location.hash = b.dataset.tab; };
+    addEventListener("hashchange", show);
+    document.addEventListener("langchange", show);
+    show();
+  </script>
+</body>
+</html>

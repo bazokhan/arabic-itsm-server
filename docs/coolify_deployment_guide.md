@@ -1,77 +1,113 @@
-# Coolify VPS Deployment Guide (Docker Compose)
+# Coolify Deployment Guide
 
-Deploys this project on Coolify with `docker-compose.yaml`, which carries:
+Production runs on Coolify with the **Dockerfile** build pack. The `Dockerfile` already sets every
+path and model default, and includes a healthcheck on `/api/health`.
 
-- a named volume `itsm_data` mounted at `/data` (models, HF cache, SQLite DB) so nothing is re-downloaded on redeploy
-- container limits sized for a 2 vCPU / 4 GB VPS: `mem_limit: 2560m`, `cpus: 1.5`
-- a healthcheck on `/api/health`
+`docker-compose.yaml` describes the same setup for local runs or a fresh server; Coolify does not use it
+(see section 7).
 
-## 1) Why the old Dockerfile deploy hung
+## 1) Current production setup
 
-- The old entrypoint downloaded every model (~3 GB) **before** starting uvicorn, so the port stayed closed for minutes and Coolify kept the deployment "in progress".
-- Dockerfile mode had no volume unless one was added by hand, so `/data` was thrown away on each deploy and the models downloaded again.
+| Setting | Value |
+|---|---|
+| Coolify resource | `bazokhan/arabic-itsm-server:main`, build pack **Dockerfile**, branch `master` |
+| Domain | `https://marbert.mo-baz.com`, internal port `8000` |
+| Server | `contabo_vps` (6 vCPU / 12 GB, shared with other apps) |
+| Persistent storage | host folder `/itsm-data` mounted at `/data` |
+| Resource limits | 3 CPUs, 4 GB memory, 4 GB memory+swap |
 
-Now the server starts in seconds and each model downloads into `/data/models` on its **first request**, once.
+`/data` holds everything that must survive a redeploy:
 
-## 2) Switch the Coolify resource to Docker Compose
+- `/data/models` — model snapshots (~1 GB each), downloaded once on first use
+- `/data/hf_cache` — Hugging Face cache
+- `/data/db/itsm.db` — SQLite: users, API tokens, classifications, feedback, monitoring
 
-1. If a deployment is stuck: open the resource → **Deployments** → cancel the running one. If it won't cancel, restart the Coolify proxy/queue from **Servers → your server**, or run `docker ps` on the VPS and stop the stuck `coolify-helper` container.
-2. Resource → **Configuration → General → Build Pack**: choose **Docker Compose**, compose file `docker-compose.yaml` (repo root).
-   If Coolify doesn't let you change the build pack, create a new resource from the same repo with **Docker Compose** and delete the old one.
-3. Domain: set it on the `app` service, port `8000` (the compose file declares `SERVICE_FQDN_APP_8000`).
+**Never remove the `/itsm-data` mount.** Without it every deploy re-downloads the models and wipes all accounts.
+
+## 2) How startup works
+
+The container starts uvicorn immediately, so the healthcheck passes within ~40 s. Models are not downloaded
+at startup: each one is fetched into `/data/models` the first time a request needs it, then loaded into memory.
+While that happens, `POST /api/classify` answers `503` with `Retry-After: 5` and the web page retries by itself.
+
+Loaded models unload after `IDLE_UNLOAD_MINUTES` without requests. At most `MAX_LOADED_MODELS` stay in
+memory; loading another evicts the least recently used.
 
 ## 3) Environment variables
 
-Set these in Coolify → **Environment Variables**. Everything else has a sensible default in the compose file.
+Set in Coolify → resource → **Environment Variables**. Mark secrets as runtime-only (not build-time), so they
+are not baked into the image.
 
-| Variable | Value |
+Required for accounts and email:
+
+| Variable | Production value |
 |---|---|
-| `PUBLIC_BASE_URL` | `https://your-domain` (used in password-reset links) |
-| `ADMIN_EMAIL` | `albaz2000eg@gmail.com` (default) |
-| `SMTP_HOST` | `smtp.zoho.com` (default) — copy from your other project if it uses `smtp.zoho.eu` etc. |
-| `SMTP_PORT` | `465` (SSL, default) or `587` (STARTTLS) |
-| `SMTP_USER` | Zoho mailbox login |
-| `SMTP_PASSWORD` | Zoho app password |
-| `SMTP_FROM` | sender address (defaults to `SMTP_USER`) |
-| `SMTP_FROM_NAME` | `Mo-Baz` (default) |
-| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET` | optional; enables Cloudflare Turnstile on register + forgot-password |
-| `HF_TOKEN` | only if model repos become private |
+| `PUBLIC_BASE_URL` | `https://marbert.mo-baz.com` (used in password-reset links) |
+| `SMTP_HOST` | `smtppro.zoho.com` |
+| `SMTP_PORT` | `465` (SSL) — use `587` for STARTTLS |
+| `SMTP_USER` | `baz@trugraph.io` |
+| `SMTP_PASSWORD` | Zoho app password (same as the Job Hunt app's `SMTP_PASS`) |
+| `SMTP_FROM` | `baz@trugraph.io` |
+| `SMTP_FROM_NAME` | `Mo-Baz` |
 
-Tuning (optional):
+Optional:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MAX_LOADED_MODELS` | `1` | models kept in RAM at once (LRU evicts the rest) |
-| `IDLE_UNLOAD_MINUTES` | `15` | unload a model after this long with no requests |
+| `ADMIN_EMAIL` | `albaz2000eg@gmail.com` | admin account, created on first start |
+| `ADMIN_PASSWORD` | unset | if set, the admin password is forced to this on every start (UI changes revert) |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET` | unset | Cloudflare Turnstile on register + forgot-password |
+| `MAX_LOADED_MODELS` | `1` | models kept in RAM; `2` fits in the 4 GB limit |
+| `IDLE_UNLOAD_MINUTES` | `15` | unload a model after this long without requests |
+| `TORCH_NUM_THREADS` | `1` | CPU threads per inference |
 | `RL_ANON_PER_MIN` / `RL_ANON_PER_DAY` | `3` / `20` | anonymous per-IP limits |
 | `RL_ANON_GLOBAL_PER_DAY` | `500` | all anonymous traffic combined |
 | `RL_USER_PER_MIN` / `RL_USER_PER_DAY` | `20` / `1000` | API token / signed-in user limits |
-| `HF_MODEL_REPOS` | 4 L3 repos | comma-separated model repos |
+| `HF_MODEL_REPOS` | 4 L3 repos (see Dockerfile) | comma-separated model repos |
 | `DEFAULT_MODEL_ID` | `marbert-arabic-itsm-l3-categories` | |
+| `HF_TOKEN` | unset | only if model repos become private |
 
-## 4) First deploy
+Check what the live app sees: `GET /api/config` shows `email_enabled` and the active rate limits.
 
-1. Deploy. Build logs should stream; the container turns healthy within ~40 s.
-2. Open `/forgot`, enter `albaz2000eg@gmail.com`, and use the emailed link to set your admin password.
-   The admin account is created automatically with a random password on first start.
-3. Open `/`, send a ticket. The first request answers "warming up" while the model downloads (a few minutes, once) and loads; the page retries by itself.
-4. Check `/admin#monitoring`: memory should show the 2560 MB cap.
+## 4) Setting up from scratch
 
-## 5) Resource notes for 2 vCPU / 4 GB
+1. Coolify → **+ New Resource → Application**, repo `bazokhan/arabic-itsm-server`, branch `master`,
+   build pack **Dockerfile**, port `8000`, your domain.
+2. **Persistent Storage** → add a directory mount: source `/itsm-data` on the host, destination `/data`.
+3. **Resource Limits** → CPUs `3`, memory `4g`, memory+swap `4g` (lower them on a small VPS:
+   roughly 1.3 GB per loaded MARBERT-size model, more for ByT5).
+4. Environment variables from section 3.
+5. Deploy. Build logs stream, and the container turns healthy in ~40 s.
+6. Set the admin password: open `/forgot` and enter `ADMIN_EMAIL`, or set `ADMIN_PASSWORD` and redeploy.
+7. Send a ticket from `/`. The first request per model waits while it downloads once and loads.
 
-- One MARBERT-size model needs roughly 1–1.3 GB RSS on CPU; ByT5 more. Keep `MAX_LOADED_MODELS=1`.
-- Inference runs one request at a time (`TORCH_NUM_THREADS=1`), others queue up to 20 s, then get `503`.
-- The research benchmark (`/admin#research`) loads two models in a separate process. Unload models first, or run it locally.
+## 5) Troubleshooting
 
-## 6) Backups
+- **Deployment stuck "in progress"**: Coolify runs one deployment per resource at a time. Cancel it in
+  **Deployments**; if it won't cancel, stop the stuck `coolify-helper` container on the server.
+- **Build fails, site unchanged**: when a deploy fails Coolify keeps the old container running. Read the
+  deployment log.
+- **Forgot-password says email isn't configured**: `SMTP_USER` or `SMTP_PASSWORD` is missing; `/api/config`
+  shows `email_enabled: false`. Send failures are logged as `[mail] failed: ...` in the app logs.
+- **Container restarts / OOM**: lower `MAX_LOADED_MODELS` or raise the memory limit. `/admin#monitoring`
+  shows memory use against the cap.
+- **Research benchmark**: `/admin#research` loads two models in a separate process. Unload models first.
+
+## 6) Backups and model updates
 
 - `/admin#export` → CSV zip or full SQL dump (admin only; the dump contains password hashes).
-- Or on the VPS: `docker run --rm -v <project>_itsm_data:/data -v $PWD:/out alpine cp /data/db/itsm.db /out/`
+- Or on the server: `cp /itsm-data/db/itsm.db ~/itsm-backup-$(date +%F).db`
+- To refresh a model after its Hugging Face repo changes, delete its marker and the next request re-downloads it:
+  `rm /itsm-data/models/<model-name>/.download_complete`
 
-## 7) Updating models
+## 7) docker-compose.yaml
 
-Delete the model folder from the volume (or the `.download_complete` marker inside it) and the next request re-downloads it:
+The compose file runs the same container with the same bind mount and limits:
 
 ```bash
-docker exec <container> rm /data/models/<model-name>/.download_complete
+docker compose up --build
 ```
+
+It mounts `/itsm-data` from the host, so on the production server it would reuse the existing data. Don't
+switch the Coolify resource to the Docker Compose build pack without a reason: it gains nothing over the
+Dockerfile setup above, and getting the mount wrong orphans the database and model cache.

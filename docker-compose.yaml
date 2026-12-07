@@ -1,19 +1,20 @@
-# Coolify: use the "Docker Compose" build pack with this file.
-# Sized for a 2 vCPU / 4 GB VPS: leaves ~1.5 GB + 0.5 CPU for Coolify/Traefik/OS.
+# Same container as production (Coolify runs the Dockerfile build pack, not this file;
+# see docs/coolify_deployment_guide.md). Use for local runs or a fresh server:
+#   docker compose up --build
+# Local plain-http login needs COOKIE_SECURE=0, and point ITSM_DATA_DIR at a local folder.
 services:
   app:
     build: .
     restart: unless-stopped
-    expose:
-      - "8000"
-    mem_limit: 2560m
-    memswap_limit: 2560m
-    cpus: 1.5
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 3
     volumes:
-      # Persists downloaded models, HF cache and the SQLite DB across deploys.
-      - itsm_data:/data
+      # Models, HF cache and the SQLite DB. Production uses host folder /itsm-data.
+      - ${ITSM_DATA_DIR:-/itsm-data}:/data
     environment:
-      - SERVICE_FQDN_APP_8000
       - PORT=8000
       - DEVICE=cpu
       - OMP_NUM_THREADS=1
@@ -28,6 +29,7 @@ services:
       - MAX_LOADED_MODELS=${MAX_LOADED_MODELS:-1}
       - IDLE_UNLOAD_MINUTES=${IDLE_UNLOAD_MINUTES:-15}
       - ADMIN_EMAIL=${ADMIN_EMAIL:-albaz2000eg@gmail.com}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
       - COOKIE_SECURE=${COOKIE_SECURE:-1}
       - SMTP_HOST=${SMTP_HOST:-smtp.zoho.com}
@@ -49,6 +51,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 40s
-
-volumes:
-  itsm_data:

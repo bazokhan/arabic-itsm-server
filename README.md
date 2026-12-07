@@ -63,7 +63,7 @@ arabic-itsm-server/
 │   └── reports/         # generated research artefacts
 ├── scripts/             # entrypoint.sh, run_model_comparison.py
 ├── tests/               # pytest smoke checks (no torch needed)
-├── docker-compose.yaml  # Coolify deployment (volume + resource limits)
+├── docker-compose.yaml  # local / fresh-server run (production uses the Dockerfile on Coolify)
 └── Dockerfile
 ```
 

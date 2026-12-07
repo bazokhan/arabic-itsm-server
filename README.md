@@ -106,6 +106,7 @@ Open:
 - Playground: `http://127.0.0.1:8000/`
 - API docs: `http://127.0.0.1:8000/docs` (OpenAPI explorer at `/swagger`)
 - Admin: `http://127.0.0.1:8000/admin` (sign in as `ADMIN_EMAIL`; set `COOKIE_SECURE=0` for plain-http local runs)
+  Set `ADMIN_PASSWORD` to give that account a password without email: it is re-applied at every start, so it overrides a password changed in the UI.
 
 Run the checks: `pytest -q tests`
 

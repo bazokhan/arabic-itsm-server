@@ -109,11 +109,25 @@ def set_password(user_id: int, password: str) -> None:
 
 
 def ensure_admin_user() -> None:
-    """Create the admin account with a random (unlogged) password if missing."""
+    """Create the admin account if missing; ADMIN_PASSWORD, when set, is its password.
+
+    ADMIN_PASSWORD is the source of truth: it is re-applied at every start, so a
+    password changed in the UI reverts to it on the next restart. Unset, the
+    account is seeded once with a random password, as before.
+    """
     email = admin_email()
-    if email and not get_user_by_email(email):
-        create_user(email, secrets.token_urlsafe(24))
-        print(f"[ok] admin account created; use 'Forgot password' to set its password", flush=True)
+    if not email:
+        return
+    password = os.getenv("ADMIN_PASSWORD", "")
+    user = get_user_by_email(email)
+    if not user:
+        create_user(email, password or secrets.token_urlsafe(24))
+        if not password:
+            print(f"[ok] admin account created; use 'Forgot password' to set its password", flush=True)
+        return
+    if password and not verify_password(password, user["password_hash"]):
+        set_password(user["id"], password)
+        print("[ok] admin password set from ADMIN_PASSWORD", flush=True)
 
 
 # ── Sessions ─────────────────────────────────────────────────────────────────
